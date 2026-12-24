@@ -2,6 +2,10 @@
 
 Finds the pieces of a project that matter for one task, so an AI like Claude reads less before it starts. It works for any project: code, tickets and documents, in one or more folders.
 
+With the [pipeline](pipeline/) it also builds a list of tickets: each in a new Claude session, with a bug hunt after it and all tests on GitHub. **Start with the [user manual](docs/MANUAL.md).**
+
+The search itself:
+
 - Runs on your computer only. No server, no account, no cost, no packages to install. It needs Python 3.9 or newer.
 - Keyword search with SQLite, plus three signs from the project itself: which files changed for similar work before, which change together, and which import each other.
 - Search by meaning can be added. It is off by default, see below.
