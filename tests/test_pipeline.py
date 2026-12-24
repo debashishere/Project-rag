@@ -74,12 +74,12 @@ class PipelineTest(unittest.TestCase):
         return (self.main / '.pipeline/done.txt').read_text().split()
 
     def test_safe_tickets_are_tested_together_and_a_risky_one_at_once(self):
-        self.queue('1', '2', '# 9', '3', '4', '5')
-        self.assertEqual(self.run_pipeline('run', '4', FAKE='4:build:risky'), 0, self.out)
-        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'hunt 2', 'build 3', 'hunt 3', 'test run', 'build 4', 'hunt 4', 'test run'])
-        self.assertEqual(self.done(), ['1', '2', '3', '4'])
+        self.queue('1', '2', '# 9', '3', '4', '5', '6')
+        self.assertEqual(self.run_pipeline('run', '5', FAKE='4:build:risky'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'hunt 2', 'build 3', 'hunt 3', 'test run', 'build 4', 'hunt 4', 'test run', 'build 5', 'hunt 5', 'test run'])
+        self.assertEqual(self.done(), ['1', '2', '3', '4', '5'])
         self.assertEqual(self.run_pipeline('run'), 0, self.out)  # The last one is not left untested
-        self.assertEqual(self.lines('calls')[-3:], ['build 5', 'hunt 5', 'test run'])
+        self.assertEqual(self.lines('calls')[-3:], ['build 6', 'hunt 6', 'test run'])
         self.assertEqual(self.lines('left-over'), [])
         self.assertIn('Start with', '\n'.join(self.lines('prompt-build-2')))
         self.assertEqual(self.sh('git status --porcelain; git branch --show-current').strip(), 'main')  # The own folder stays as it was
