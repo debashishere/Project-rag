@@ -3,6 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import bench
+import rag
 
 
 class BenchTest(unittest.TestCase):
@@ -333,6 +334,225 @@ class BenchTest(unittest.TestCase):
         self.assertNotIn('tests found in', proc.stdout)
         self.assertNotIn('docs found in', proc.stdout)
         self.assertIn('pack of 8000: file list / code', proc.stdout)
+
+    def test_multi_source_config_template_and_default_fallback(self):
+        self.write('docs/adr/001-claims.md', '# ADR 001\n\nRecord alphaClaim decision context.\n')
+        self.write('CONTEXT.md', '# Glossary\n\nalphaClaim domain terminology.\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'add adr and context')
+
+        self.write('src/alpha.ts', 'export function alphaClaim() {\n  return 7;\n}\n')
+        self.write('docs/adr/001-claims.md', '# ADR 001\n\nRecord alphaClaim decision context updated.\n')
+        self.git('commit', '-qam', 'update alpha and adr')
+        target = self.head()
+
+        cases_file = self.root / 'cases.json'
+        cases_file.write_text(json.dumps([{'name': 't11', 'commit': target, 'task': 'alphaClaim decision context'}]))
+        bench_py = Path(__file__).parent.parent / 'bench.py'
+
+        # Fallback when config is omitted: single 'app' source
+        fallback_work = self.root / 'work_fallback'
+        fallback_work.mkdir()
+        fallback_project = bench.prepare((str(self.repo), {'commit': target, 'task': 'alphaClaim'}, str(fallback_work), [{}]))
+        self.assertEqual(
+            fallback_project.sources,
+            [{'name': 'app', 'path': 'code', 'skip': ['.scratch']}],
+        )
+
+        # Multi-source template via --config and BENCH_RAG_CONFIG
+        template = self.root / 'template.rag.json'
+        template.write_text(json.dumps({
+            'name': 'demo',
+            'sources': [
+                {'name': 'app', 'path': '.', 'skip': ['docs/adr', 'CONTEXT.md', '.scratch']},
+                {'name': 'decisions', 'path': '.', 'include': ['docs/*', 'CONTEXT.md']},
+            ],
+        }))
+
+        cli_work = self.root / 'work_cli_cfg'
+        cli_work.mkdir()
+        proc = subprocess.run(
+            [sys.executable, str(bench_py), '--config', str(template), str(self.repo), str(cases_file), str(cli_work)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn('docs found in (1 cases):', proc.stdout)
+        rag_json = json.loads((cli_work / target / 'rag.json').read_text())
+        self.assertEqual([s['name'] for s in rag_json['sources']], ['app', 'decisions'])
+        self.assertEqual(rag_json['sources'][0]['path'], 'code')
+        self.assertEqual(rag_json['sources'][1]['path'], 'code')
+        self.assertEqual(rag_json['sources'][1]['include'], ['docs/*', 'CONTEXT.md'])
+
+        os.environ['RAG_HOME'] = str(cli_work / 'index')
+        project = rag.Project(cli_work / target / 'rag.json')
+        with rag.Index(project) as idx:
+            rows = set(idx.db.execute('SELECT source, path FROM files'))
+        os.environ['RAG_HOME'] = str(self.rag_home)
+        self.assertIn(('app', 'src/alpha.ts'), rows)
+        self.assertIn(('decisions', 'docs/adr/001-claims.md'), rows)
+        self.assertIn(('decisions', 'CONTEXT.md'), rows)
+        self.assertNotIn(('app', 'CONTEXT.md'), rows)
+        self.assertNotIn(('app', 'docs/adr/001-claims.md'), rows)
+
+        # Also works via BENCH_RAG_CONFIG env var
+        env_work = self.root / 'work_env_cfg'
+        env_work.mkdir()
+        env_proc = subprocess.run(
+            [sys.executable, str(bench_py), str(self.repo), str(cases_file), str(env_work)],
+            env={**os.environ, 'BENCH_RAG_CONFIG': str(template)},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn('docs found in (1 cases):', env_proc.stdout)
+        env_rag_json = json.loads((env_work / target / 'rag.json').read_text())
+        self.assertEqual([s['name'] for s in env_rag_json['sources']], ['app', 'decisions'])
+
+    def test_template_paths_resolve_inside_historical_checkout_never_live_working_tree(self):
+        self.write('docs/adr/001-claims.md', '# ADR 001\n\nCommitted adrDecisionOne.\n')
+        self.write('CONTEXT.md', '# Glossary\n\nCommitted glossaryTermTwo.\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'add adr and context')
+
+        self.write('src/alpha.ts', 'export function alphaClaim() {\n  return "updated";\n}\n')
+        self.git('commit', '-qam', 'update alpha')
+        target = self.head()
+
+        # Uncommitted / live files that must NEVER be indexed
+        self.write('src/alpha.ts', 'export function liveWorkingTreeZebra() {\n  return 999;\n}\n')
+        self.write('docs/uncommitted.md', '# Uncommitted\n\nliveUncommittedQuux\n')
+        self.write('.scratch/live_note.md', '# Live Note\n\nliveScratchPlugh\n')
+
+        sibling_build = self.root / f'{self.repo.name}-build'
+        sibling_build.mkdir()
+        (sibling_build / 'src').mkdir()
+        (sibling_build / 'src' / 'live_build.ts').write_text('export const liveSiblingCorge = 1;\n')
+
+        outside_dir = self.root / 'outside_vault'
+        outside_dir.mkdir()
+        (outside_dir / 'secret.md').write_text('# External\n\nliveExternalGrault\n')
+
+        template = self.repo / '.scratch' / 'rag.json'
+        template.write_text(json.dumps({
+            'name': 'spoileralert',
+            'sources': [
+                {'name': 'app', 'path': f'../../{self.repo.name}-build', 'skip': ['docs/adr', 'CONTEXT.md', '.scratch']},
+                {'name': 'decisions', 'path': '..', 'include': ['docs/*', 'CONTEXT.md']},
+                {'name': 'notes', 'path': '.', 'skip': ['rag.json']},
+                {'name': 'external', 'path': str(outside_dir)},
+            ],
+        }))
+
+        project = bench.prepare((str(self.repo), {'commit': target, 'task': 'alphaClaim'}, str(self.work), [{}], 8000, str(template)))
+        rag_json = json.loads((self.work / target / 'rag.json').read_text())
+        self.assertEqual([s['name'] for s in rag_json['sources']], ['app', 'decisions'])
+        self.assertEqual(rag_json['sources'][0]['path'], 'code')
+        self.assertEqual(rag_json['sources'][1]['path'], 'code')
+
+        with rag.Index(project) as idx:
+            rows = set(idx.db.execute('SELECT source, path FROM files'))
+            self.assertIn(('app', 'src/alpha.ts'), rows)
+            self.assertIn(('decisions', 'docs/adr/001-claims.md'), rows)
+            self.assertIn(('decisions', 'CONTEXT.md'), rows)
+            self.assertNotIn(('app', 'CONTEXT.md'), rows)
+            for forbidden in (
+                'liveWorkingTreeZebra',
+                'liveUncommittedQuux',
+                'liveScratchPlugh',
+                'liveSiblingCorge',
+                'liveExternalGrault',
+            ):
+                self.assertEqual(idx.search(forbidden), [], f'Found leaked live word: {forbidden}')
+            self.assertEqual([h['path'] for h in idx.search('adrDecisionOne', ['doc'])], ['docs/adr/001-claims.md'])
+
+    def test_missing_optional_doc_paths_and_globs_in_older_commits_are_omitted_without_error(self):
+        # Early commit before docs/ or CONTEXT.md exist
+        self.write('src/alpha.ts', 'export function alphaClaim() {\n  return 10;\n}\n')
+        self.git('commit', '-qam', 'early alpha update before docs')
+        early_commit = self.head()
+
+        # Later commit adds docs/guides and CONTEXT.md, then updates both code and guide
+        self.write('docs/guides/guide.md', '# Guide\n\nGuide for alphaClaim workflow.\n')
+        self.write('CONTEXT.md', '# Context\n\nGlossary for alphaClaim.\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'introduce guides and context')
+
+        self.write('src/alpha.ts', 'export function alphaClaim() {\n  return 20;\n}\n')
+        self.write('docs/guides/guide.md', '# Guide\n\nUpdated guide for alphaClaim workflow.\n')
+        self.git('commit', '-qam', 'update alpha and guide')
+        late_commit = self.head()
+
+        template = self.root / 'multi.rag.json'
+        template.write_text(json.dumps({
+            'sources': [
+                {'name': 'app', 'path': '.', 'skip': ['docs/guides', 'CONTEXT.md', '.scratch']},
+                {'name': 'decisions', 'path': '.', 'include': ['docs/*', 'CONTEXT.md']},
+                {'name': 'guides', 'path': 'docs/guides'},
+            ],
+        }))
+
+        early_measured = bench.measure_case((str(self.repo), {'commit': early_commit, 'task': 'alphaClaim'}, str(self.work), [{}], 8000, str(template)))
+        self.assertEqual(early_measured['results'][0][0], 1.0)
+        early_rag = json.loads((self.work / early_commit / 'rag.json').read_text())
+        self.assertEqual([s['name'] for s in early_rag['sources']], ['app'])
+
+        late_work = self.root / 'work_late'
+        late_work.mkdir()
+        late_measured = bench.measure_case((str(self.repo), {'commit': late_commit, 'task': 'alphaClaim workflow'}, str(late_work), [{}], 8000, str(template)))
+        self.assertEqual(late_measured['results'][0][0], 1.0)
+        late_rag = json.loads((late_work / late_commit / 'rag.json').read_text())
+        self.assertEqual([s['name'] for s in late_rag['sources']], ['app', 'decisions', 'guides'])
+
+        # Template with only optional docs falls back to app when absent in older commit
+        docs_only_tpl = self.root / 'docs_only.rag.json'
+        docs_only_tpl.write_text(json.dumps({'sources': [{'name': 'guides', 'path': 'docs/guides'}]}))
+        fallback_work = self.root / 'work_doc_only_fallback'
+        fallback_work.mkdir()
+        bench.prepare((str(self.repo), {'commit': early_commit, 'task': 'alphaClaim'}, str(fallback_work), [{}], 8000, str(docs_only_tpl)))
+        fb_rag = json.loads((fallback_work / early_commit / 'rag.json').read_text())
+        self.assertEqual(fb_rag['sources'], [{'name': 'app', 'path': 'code', 'skip': ['.scratch']}])
+
+    def test_measure_resolves_subfolder_sources_to_repo_relative_paths(self):
+        self.write('src/alpha.test.ts', 'import { alphaClaim } from "./alpha";\ntest("alphaClaim", () => expect(alphaClaim()).toBe(1));\n')
+        self.write('docs/guides/alpha_guide.md', '# Alpha Guide\n\nExplains alphaClaim guide behavior.\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'add subfolder test and guide')
+
+        self.write('src/alpha.ts', 'export function alphaClaim() {\n  return 99;\n}\n')
+        self.write('src/alpha.test.ts', 'import { alphaClaim } from "./alpha";\ntest("alphaClaim", () => expect(alphaClaim()).toBe(99));\n')
+        self.write('docs/guides/alpha_guide.md', '# Alpha Guide\n\nExplains alphaClaim guide behavior 99.\n')
+        self.git('commit', '-qam', 'update subfolder code, test, and guide')
+        target = self.head()
+
+        template = self.root / 'subfolders.rag.json'
+        template.write_text(json.dumps({
+            'sources': [
+                {'name': 'code', 'path': 'src'},
+                {'name': 'guides', 'path': 'docs/guides'},
+            ],
+        }))
+
+        job = (str(self.repo), {'commit': target, 'task': 'alphaClaim guide'}, str(self.work), [{}], 8000, str(template))
+        measured = bench.measure_case(job)
+        self.assertEqual(measured['changed']['code'], ['src/alpha.ts'])
+        self.assertEqual(measured['changed']['test'], ['src/alpha.test.ts'])
+        self.assertEqual(measured['changed']['doc'], ['docs/guides/alpha_guide.md'])
+        self.assertIn('src/alpha.ts', measured['ranked'])
+        self.assertIn('src/alpha.ts', measured['listed'])
+        self.assertIn('src/alpha.ts', measured['packed'])
+        self.assertIn('src/alpha.test.ts', measured['ranked_tests'])
+        self.assertIn('src/alpha.test.ts', measured['nearby_tests'])
+        self.assertIn('docs/guides/alpha_guide.md', measured['searched_docs'])
+        self.assertIn('docs/guides/alpha_guide.md', measured['packed_docs'])
+        self.assertEqual(measured['results'][0], [1.0] * 7)
+        self.assertEqual(measured['test_results'], [[1.0, 1.0, 1.0]])
+        self.assertEqual(measured['doc_results'], [[1.0, 1.0, 1.0]])
+
+        _, changed, ranked, results = bench.measure(job)
+        self.assertEqual(changed, ['src/alpha.ts'])
+        self.assertIn('src/alpha.ts', ranked)
+        self.assertEqual(results[0], [1.0] * 7)
 
 
 if __name__ == '__main__':
