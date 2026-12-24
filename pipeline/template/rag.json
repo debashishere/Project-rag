@@ -1,0 +1,6 @@
+{
+  "sources": [
+    { "name": "app", "path": "made by setup", "skip": ["package-lock.json"] },
+    { "name": "notes", "path": ".", "include": ["TICKETS.md"] }
+  ]
+}

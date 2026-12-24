@@ -1,0 +1,29 @@
+# Copy to .github/workflows/tests.yml and change the commands. A push to test-run/... tests a finished ticket.
+name: Tests
+on:
+  pull_request:
+  push:
+    branches: ['test-run/**']
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # The report tells Claude what failed. Jest and Vitest: JSON. Others: JUnit XML, for example pytest --junitxml=report.xml
+      - run: npm test -- --json --outputFile=report.json
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report
+          path: report.json

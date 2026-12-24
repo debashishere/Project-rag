@@ -1,0 +1,258 @@
+#!/bin/bash
+# Builds the tickets of a project one after another, each in a new Claude with an empty context.
+# A second new Claude hunts for bugs in it, gate.sh checks the added code, and github.sh runs every test on GitHub:
+# at once for a risky change, together for a few safe ones. A ticket is done only when that has passed.
+# What Claude says is not enough: the script checks for itself. See docs/MANUAL.md.
+#   pipeline.sh setup      make the settings for the project in this folder
+#   pipeline.sh run        build all tickets that are left
+#   pipeline.sh run 5      build only the next 5
+#   pipeline.sh status     what is done and what is next
+#   pipeline.sh stop       stop after the ticket that is running now
+# It stops by itself when a ticket is blocked or fails. Run it again: an unfinished ticket is continued first.
+set -uo pipefail
+KIT=$(cd "$(dirname "$0")" && pwd -P)
+MAIN=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "Start this inside the git folder of your project."; exit 2; }
+RUN=${PIPELINE_DIR:-$MAIN/.pipeline} # Settings, tickets, journal and logs of this project
+
+if [ "${1:-}" = setup ]; then
+  [ -e "$RUN/config.sh" ] && { echo "$RUN exists already. Nothing was changed."; exit 1; }
+  mkdir -p "$RUN" && cp "$KIT/template/"* "$RUN/" || exit 1
+  python3 - "$RUN/rag.json" "$MAIN" <<'PY' || exit 1
+import json, sys
+file, main = sys.argv[1:]
+settings = json.load(open(file))
+settings['sources'][0]['path'] = main + '-build'
+json.dump(settings, open(file, 'w'), indent=2)
+PY
+  # Private to this computer: it holds logs and notes
+  grep -qxF .pipeline/ "$(git rev-parse --git-path info/exclude)" 2>/dev/null || { mkdir -p "$(git rev-parse --git-path info)"; echo .pipeline/ >> "$(git rev-parse --git-path info/exclude)"; }
+  for skill in solid-code bug-hunt; do
+    [ -e "$MAIN/.claude/skills/$skill" ] && echo "Kept your own skill $skill" || { mkdir -p "$MAIN/.claude/skills" && cp -R "$KIT/skills/$skill" "$MAIN/.claude/skills/"; }
+  done
+  echo "Made $RUN and the skills in .claude/skills. Next: step 2 in $(dirname "$KIT")/docs/MANUAL.md"
+  exit 0
+fi
+[ -f "$RUN/config.sh" ] || { echo "No settings in $RUN. Make them with: pipeline.sh setup"; exit 2; }
+
+# The settings, see template/config.sh
+BASE=main BUILD=$MAIN-build INSTALL= CHECKS=() LINT_COUNT= CODE_PATHS=(.) TEST_FILES='(^|/)(tests?|__tests__|e2e|spec)/|\.(test|spec)\.|(^|/)test_'
+RISKY= BUNDLE=3 BRANCHES=feat/ticket- WORKFLOW=Tests NOTES=$RUN RAG_SETTINGS=$RUN/rag.json PACK_TOKENS=8000
+. "$RUN/config.sh" || { echo "$RUN/config.sh has an error"; exit 2; }
+export TEST_FILES WORKFLOW
+CLAUDE=${CLAUDE_BIN:-claude}
+mkdir -p "$RUN/logs" "$RUN/results" "$RUN/to-post"
+touch "$RUN/done.txt" "$RUN/untested.txt" "$NOTES/TICKETS.md"
+
+items() { tr -d '\r ' < "$RUN/queue.txt" | grep -E '^([0-9]+|TESTS[A-Za-z0-9-]*)$'; }
+next() { items | grep -vxFf "$RUN/done.txt" | head -1; }
+say() { echo "[$(date +%H:%M)] $*"; }
+ITEM=
+name() { case $1 in TESTS*) echo "$1" ;; *) echo "#$1" ;; esac; }
+journal() { echo "- $(date '+%d %b %Y %H:%M') | $(name "$ITEM") | $*" >> "$RUN/JOURNAL.md"; }
+stop_with() { [ -n "$ITEM" ] && journal "**not finished**: $(echo "$*" | sed "s/^$ITEM:* *//")"; ITEM=; say "STOPPED: $*"; exit 1; }
+add_result() { sed 1d "$RESULT" | sed '/^[[:space:]]*$/d; s/^[-* ]*/  - /' >> "$RUN/JOURNAL.md"; }
+[ -f "$RUN/JOURNAL.md" ] || printf '# Ticket journal\n\nOldest first. The script writes when a ticket starts, stops and is done. The Claude that builds it adds what it finished on the way.\n\n' > "$RUN/JOURNAL.md"
+
+case "${1:-help}" in
+  status)
+    echo "Done: $(grep -c . "$RUN/done.txt") of $(items | grep -c .)"
+    items | while read -r i; do grep -qxF "$i" "$RUN/done.txt" && echo "  done        $i" || { [ -f "$RUN/start-of-$i" ] && echo "  unfinished  $i" || echo "  -           $i"; }; done
+    [ -s "$RUN/untested.txt" ] && echo "Built, tests wait for the next ones: $(tr '\n' ' ' < "$RUN/untested.txt")"
+    echo "Last in the journal:"; grep '^- ' "$RUN/JOURNAL.md" | tail -3
+    exit 0 ;;
+  stop) touch "$RUN/stop"; echo "It will stop after the ticket that is running now."; exit 0 ;;
+  run) LEFT=${2:-1000}; case $LEFT in *[!0-9]*|0) echo "Use: pipeline.sh run [number of tickets]"; exit 2 ;; esac ;;
+  *) sed -n '2,/^set/p' "$0" | grep '^#' | cut -c3-; exit 2 ;;
+esac
+
+# One run at a time. The lock of a run that was killed is taken over
+if ! mkdir "$RUN/lock" 2>/dev/null; then
+  kill -0 "$(cat "$RUN/lock/pid" 2>/dev/null)" 2>/dev/null && stop_with "another run is still going"
+fi
+echo $$ > "$RUN/lock/pid"
+trap 'rm -rf "$RUN/lock"' EXIT
+interrupted() { [ -n "$ITEM" ] && journal "**interrupted**, continue it next time"; echo; say "Interrupted. Run it again to continue."; exit 130; }
+trap interrupted INT TERM HUP
+rm -f "$RUN/stop"
+
+# The Mac must not fall asleep during a run
+command -v caffeinate >/dev/null && caffeinate -i -w $$ &
+
+if [ ! -d "$BUILD" ]; then
+  say "First time: making the build folder $BUILD"
+  git -C "$MAIN" worktree add --detach "$BUILD" "$BASE" >/dev/null || stop_with "the build folder could not be made"
+fi
+for skill in solid-code bug-hunt; do
+  git -C "$MAIN" cat-file -e "$BASE:.claude/skills/$skill/SKILL.md" 2>/dev/null || stop_with "the skill $skill is not committed on $BASE. See step 3 in docs/MANUAL.md"
+done
+if [ -n "$INSTALL" ] && [ "$(cat "$RUN/installed" 2>/dev/null)" != "$INSTALL" ]; then
+  say "Installing packages"
+  (cd "$BUILD" && bash -c "$INSTALL") > "$RUN/logs/install.log" 2>&1 || stop_with "the installation failed. Log: $RUN/logs/install.log"
+  echo "$INSTALL" > "$RUN/installed"
+fi
+
+last_words() { python3 -c 'import json,sys
+for l in reversed(open(sys.argv[1]).read().splitlines()):
+    try: d = json.loads(l)
+    except ValueError: print(l[:300]); break
+    if d.get("type") == "result": print(str(d.get("result"))[:600]); break' "$1"; }
+
+# The context pack for a session. RAG=off builds without it, to compare
+RAG=${RAG:-$(dirname "$KIT")/rag.py}
+make_pack() {
+  PACK=$RUN/packs/$(basename "$RESULT" .txt).md
+  mkdir -p "$RUN/packs"; rm -f "$PACK"
+  [ -x "$RAG" ] || return 1
+  local changed=()
+  [ "$skill" = bug-hunt ] && changed=(--changed "app:$START")
+  # When it fails, the ticket is built without it
+  ( case $ITEM in TESTS*) git -C "$BUILD" log -30 --format=%B ;; *) cd "$BUILD" && gh issue view "$ITEM" --json title,body --jq '.title + "\n" + .body' ;; esac > "$PACK.task" &&
+    RAG_CONFIG=$RAG_SETTINGS "$RAG" index >> "$LOG.rag" &&
+    RAG_CONFIG=$RAG_SETTINGS "$RAG" pack "$PACK.task" --budget "$PACK_TOKENS" ${changed[@]+"${changed[@]}"} > "$PACK" ) 2>> "$LOG.rag" || rm -f "$PACK"
+  rm -f "$PACK.task"
+  [ -s "$PACK" ]
+}
+
+# What a session used, to see whether the script gets better
+cost() {
+  python3 - "$1" <<'PY'
+import json, sys
+for line in open(sys.argv[1], errors='replace'):
+    try: d = json.loads(line)
+    except ValueError: continue
+    if isinstance(d, dict) and d.get('type') == 'result':
+        u = d.get('usage') or {}
+        read = sum(u.get(k) or 0 for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
+        print(f"{(d.get('duration_ms') or 0) / 60000:.0f} min, {d.get('num_turns')} turns, {read / 1e6:.1f}M tokens read", end='')
+PY
+}
+
+# One new Claude. $1 instructions, $2 result file, $3 what it does, $4 the skill it must load
+session() {
+  local template=$1 RESULT=$2 what=$3 skill=$4 prompt code extra=
+  LOG=$RUN/logs/$(basename "$RESULT" .txt)-$(date +%m%d-%H%M%S).log
+  [ -f "$RESULT" ] && mv "$RESULT" "$RESULT.before"
+  if [ -n "$AGAIN" ]; then
+    extra="An earlier session worked on this and did not finish. Read the lines about $(name "$ITEM") in $RUN/JOURNAL.md, then look at \`git log\`, \`git status\` and $RESULT.before if it exists, and continue from there."
+    [ -s "$RUN/gate-$ITEM" ] && extra="$extra The checks after your work refused it. Fix the causes in the code, not the checks, then run only the tests that failed. What failed: $(cat "$RUN/gate-$ITEM")"
+  fi
+  prompt=$(sed -e "s|@NAME@|$(name "$ITEM")|g" -e "s|@ITEM@|$ITEM|g" -e "s|@BUILD@|$BUILD|g" -e "s|@BRANCH@|$BRANCH|g" -e "s|@NOTES@|$NOTES|g" -e "s|@RUN@|$RUN|g" -e "s|@RESULT@|$RESULT|g" -e "s|@GROUP@|$GROUP|g" -e "s|@START@|$START|g" "$([ -f "$RUN/$template" ] && echo "$RUN/$template" || echo "$KIT/prompts/$template")")
+  [ -s "$RUN/rules.md" ] && prompt="$prompt
+
+Rules of this project. They come before the instructions above:
+$(cat "$RUN/rules.md")"
+  make_pack && extra="$extra
+Start with $PACK: files, notes and code that probably matter for this ticket. It finds only about half of the files, so search further where the ticket asks for more, and open the real file before you change it. More pieces: \`RAG_CONFIG=$RAG_SETTINGS $RAG search \"words\"\` (add --kind code, test or doc)."
+  journal "$what $([ -n "$AGAIN" ] && echo continued || echo started) in a new Claude"
+  say "$ITEM: $what $([ -n "$AGAIN" ] && echo continued || echo started)"
+  (cd "$BUILD" && printf '%s\n\n%s\n' "$prompt" "$extra" | "$CLAUDE" -p --name "$what $ITEM" --output-format stream-json --verbose \
+    --permission-mode auto --permission-prompts none --add-dir "$NOTES" \
+    --disallowedTools "Bash(git push *)" "Bash(git merge *)" "Bash(gh pr *)" "Bash(gh issue create *)" "Bash(gh issue edit *)" "Bash(gh issue close *)" "Bash(gh issue comment *)" \
+  ) > "$LOG" 2>&1
+  code=$?
+  [ $code -eq 0 ] || { last_words "$LOG"; stop_with "$ITEM: Claude ended with an error ($code). Usage limit or network? Log: $LOG"; }
+  [ -s "$RESULT" ] || { last_words "$LOG"; stop_with "$ITEM: no result was written. Log: $LOG"; }
+
+  # The script checks for itself and does not only believe the result
+  STATE=$(head -1 "$RESULT")
+  sed 's/^/    /' "$RESULT"
+  case $STATE in DONE|"DONE no code") ;; *) journal "**blocked**, because:"; add_result; stop_with "$ITEM is blocked. Read $RESULT" ;; esac
+  grep -qE "\"name\":\"Skill\",\"input\":\{[^}]*\"$skill\"|\"file_path\":\"[^\"]*skills/$skill/SKILL.md\"" "$LOG" || stop_with "$ITEM: the skill $skill was not loaded, so this $what does not count"
+  if [ "$skill" = bug-hunt ]; then
+    for attack in Stranger Twice Halfway Edges Clock Untrue Before; do
+      grep -qi "$attack" "$RESULT" || stop_with "$ITEM: the bug hunt does not report the attack \"$attack\""
+    done
+  fi
+  [ "$(git -C "$BUILD" branch --show-current)" = "$BRANCH" ] || stop_with "$ITEM: the build folder is on another branch"
+  [ -z "$(git -C "$BUILD" status --porcelain)" ] || stop_with "$ITEM: not everything was committed"
+  local pids=() n=0 check failed=
+  for check in ${CHECKS[@]+"${CHECKS[@]}"}; do (cd "$BUILD" && bash -c "$check") >> "$LOG" 2>&1 & pids[n]=$!; n=$((n + 1)); done
+  for ((n = 0; n < ${#pids[@]}; n++)); do wait "${pids[n]}" || failed="$failed ${CHECKS[n]};"; done
+  [ -z "$failed" ] || stop_with "$ITEM: this check fails:$failed Log: $LOG"
+  journal "$what finished ($(cost "$LOG")$([ -s "$PACK" ] && echo ", with a context pack"))"
+  add_result
+  AGAIN=
+}
+
+# Keeps what was refused for the next Claude and for the journal
+refused() { sed 's/^/    /' "$RUN/gate-$ITEM"; journal "$1 **refused**. Log: $2"; sed 's/^/  - /' "$RUN/gate-$ITEM" >> "$RUN/JOURNAL.md"; }
+
+gate() {
+  local log=$RUN/logs/$ITEM-gate-$(date +%m%d-%H%M%S).log code
+  if ! "$KIT/gate.sh" "$BUILD" "$START" "$log" "$(cat "$RUN/lint-of-$ITEM" 2>/dev/null)" "$LINT_COUNT" "${CODE_PATHS[@]}" > "$RUN/gate-$ITEM"; then refused "code check" "$log"; return 1; fi
+  if ! must_test; then
+    rm -f "$RUN/gate-$ITEM"; journal "code check passed. Safe change: its tests run on GitHub together with the next ones"; return 0
+  fi
+  say "$ITEM: every test on GitHub, for$(sed 's/^/ /' "$RUN/untested.txt" | tr -d '\n') $ITEM"
+  "$KIT/github.sh" "$BUILD" "$ITEM" "$log" > "$RUN/gate-$ITEM"; code=$?
+  case $code in
+    0) rm -f "$RUN/gate-$ITEM"; : > "$RUN/untested.txt"; rm -f "$RUN/must-test"; journal "every test passed on GitHub"; return 0 ;;
+    1) touch "$RUN/must-test"; refused "tests on GitHub" "$log"; return 1 ;;
+    *) local why; why=$(head -1 "$RUN/gate-$ITEM"); rm -f "$RUN/gate-$ITEM"; stop_with "$ITEM: $why" ;;
+  esac
+}
+
+# Safe changes wait for each other, at most $BUNDLE of them. A change that could hurt a client is tested at once.
+# Claude may call a change risky, but cannot call one safe that touches these files
+must_test() {
+  [ -e "$RUN/must-test" ] && return 0 # Something failed and is not proven to be repaired
+  case $ITEM in TESTS*) return 0 ;; esac
+  [ "$LEFT" -eq 1 ] || [ "$(items | tail -1)" = "$ITEM" ] && return 0 # Nothing comes after it that could be tested with it
+  grep -qiE '^[-* ]*risk: *low' "$RUN/results/$ITEM-hunt.txt" || return 0
+  git -C "$BUILD" diff --name-only "$START"..HEAD | grep -qE "${RISKY:-.}" && return 0 # Without a list, everything is risky
+  [ $(($(grep -c . "$RUN/untested.txt") + 1)) -ge "$BUNDLE" ]
+}
+
+while [ "$LEFT" -gt 0 ]; do
+  ITEM=$(next)
+  [ -n "$ITEM" ] || { say "All tickets in the list are done."; break; }
+  [ -e "$RUN/stop" ] && { rm -f "$RUN/stop"; say "Stopped as you asked. Next: $ITEM"; ITEM=; break; }
+
+  case $ITEM in TESTS*) BRANCH=test/group-${ITEM#TESTS-} ;; *) BRANCH=$BRANCHES$ITEM ;; esac
+  # The tickets since the TESTS line before this one
+  GROUP=$(items | awk -v me="$ITEM" '$0==me{print g; exit} /^TESTS/{g=""; next} {g=g " #" $0}')
+
+  AGAIN=
+  if [ "$(git -C "$BUILD" branch --show-current)" = "$BRANCH" ]; then
+    AGAIN=yes
+  else
+    [ -z "$(git -C "$BUILD" status --porcelain)" ] || stop_with "there is unsaved work in $BUILD"
+    git -C "$BUILD" switch -q -c "$BRANCH" 2>/dev/null || stop_with "the branch $BRANCH could not be made. Does it exist already?"
+    # The newest skills and test setup, also when they changed after the first ticket
+    git -C "$BUILD" merge-base --is-ancestor "$BASE" HEAD || git -C "$BUILD" merge -q --no-edit "$BASE" >/dev/null || stop_with "$BASE could not be merged into $BRANCH"
+    [ -z "$LINT_COUNT" ] || (cd "$BUILD" && bash -c "$LINT_COUNT") > "$RUN/lint-of-$ITEM" 2>/dev/null
+    git -C "$BUILD" rev-parse HEAD > "$RUN/start-of-$ITEM"
+  fi
+  START=$(cat "$RUN/start-of-$ITEM")
+
+  case $ITEM in
+    TESTS*) session tests.md "$RUN/results/$ITEM.txt" tests solid-code; gate || { AGAIN=yes; session tests.md "$RUN/results/$ITEM.txt" tests solid-code; gate || stop_with "$ITEM: refused twice"; } ;;
+    *)
+      if [ ! -f "$RUN/built-$ITEM" ]; then
+        session ticket.md "$RUN/results/$ITEM.txt" build solid-code
+        if [ "$STATE" = DONE ] && [ "$(git -C "$BUILD" rev-parse HEAD)" = "$START" ]; then stop_with "$ITEM: it says done, but nothing was committed"; fi
+        echo "$STATE" > "$RUN/built-$ITEM"
+      fi
+      # Nothing to hunt in when a ticket changed no code
+      if [ "$(git -C "$BUILD" rev-parse HEAD)" != "$START" ]; then
+        session hunt.md "$RUN/results/$ITEM-hunt.txt" "bug hunt" bug-hunt
+        # When the gate refuses, Claude gets one more try with the reasons
+        gate || { AGAIN=yes; session hunt.md "$RUN/results/$ITEM-hunt.txt" "bug hunt" bug-hunt; gate || stop_with "$ITEM: refused twice"; }
+      fi ;;
+  esac
+
+  case $ITEM in TESTS*) ;; *) [ "$(git -C "$BUILD" rev-parse HEAD)" = "$START" ] || grep -q "| $(name "$ITEM") | every test passed" "$RUN/JOURNAL.md" || echo "$ITEM" >> "$RUN/untested.txt" ;; esac
+  echo "$ITEM" >> "$RUN/done.txt"
+  journal "**done** on \`$BRANCH\`, $(git -C "$BUILD" rev-list --count "$START"..HEAD) commits, last $(git -C "$BUILD" rev-parse --short HEAD)"
+  LEFT=$((LEFT - 1))
+  say "$ITEM: done. $(grep -c . "$RUN/done.txt") of $(items | grep -c .)"
+  ITEM=
+done
+
+# Only when the last ticket changed no code and safe ones were still waiting
+if [ -s "$RUN/untested.txt" ]; then
+  say "Every test on GitHub, for $(tr '\n' ' ' < "$RUN/untested.txt")"
+  ITEM=$(tail -1 "$RUN/untested.txt")
+  "$KIT/github.sh" "$BUILD" rest "$RUN/logs/rest-$(date +%m%d-%H%M%S).log" || stop_with "the tests of the waiting tickets did not pass"
+  : > "$RUN/untested.txt"; journal "every test passed on GitHub"
+fi

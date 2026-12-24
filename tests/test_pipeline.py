@@ -1,0 +1,139 @@
+"""Runs the real scripts on an invented project, with a stand-in for Claude and for GitHub."""
+import os, subprocess, tempfile, unittest
+from pathlib import Path
+
+KIT = Path(__file__).resolve().parent.parent / 'pipeline'
+
+CLAUDE = r'''#!/bin/bash
+# Does what FAKE says for this ticket and session
+prompt=$(cat); result=$(echo "$prompt" | grep -oE '/[^ ]*/results/[A-Za-z0-9-]+\.txt' | head -1)
+kind=build skill=solid-code; case $result in *-hunt.txt) kind=hunt skill=bug-hunt ;; esac
+n=$(basename "$result" .txt); n=${n%-hunt}
+echo "$kind $n" >> "$T/calls"; echo "$prompt" > "$T/prompt-$kind-$n"
+echo "$prompt" | grep -oE '@[A-Z]+@' >> "$T/left-over"
+does=$(echo " $FAKE " | grep -oE " $n:$kind:[a-z]+" | cut -d: -f3)
+[ "$does" = crash ] && exit 1
+[ "$does" = unskilled ] || echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"'$skill'"}}]}}'
+[ "$does" = silent ] && exit 0
+file=src/page.js; [ "$does" = risky ] && file=src/payment.js
+[ "$does" = todo ] && [ ! -e "$T/did-todo" ] && { touch "$T/did-todo"; echo '// TODO later' >> src/page.js; }
+[ "$does" = nocode ] || { echo "// $kind $n" >> $file; git add -A; git commit -qm "$kind $n"; }
+[ "$does" = dirty ] && echo x > src/forgotten.js
+{ case $does in blocked) echo BLOCKED ;; nocode) echo DONE no code ;; *) echo DONE ;; esac
+  [ $kind = hunt ] && echo "Risk: low" && printf '%s: tried\n' Stranger Twice Halfway Edges Clock Untrue Before; } > "$result"
+echo '{"type":"result","duration_ms":60000,"num_turns":3,"usage":{"input_tokens":5}}'
+'''
+
+GH = r'''#!/bin/bash
+# GitHub: GH_FAILS says how many test runs fail, GH_OFF that none starts
+case "$1 $2" in
+  "issue view") echo "Ticket $3 about the page" ;;
+  "run list") [ -n "${GH_OFF:-}" ] || ! git ls-remote --exit-code origin "refs/heads/$4" | grep -q "$6" || echo 7 ;;
+  "run view") case "$*" in
+      *status,conclusion*) echo "test run" >> "$T/calls"; [ "$(grep -c 'test run' "$T/calls")" -le "${GH_FAILS:-0}" ] && echo "completed failure" || echo "completed success" ;;
+      *) echo "Failed job: tests" ;; esac ;;
+  "run download") echo '<testsuite><testcase classname="page" name="opens"><failure message="button is gone"/></testcase></testsuite>' > "$5/report.xml" ;;
+esac
+'''
+
+
+class PipelineTest(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp()).resolve()
+        self.main = self.t / 'shop'
+        (self.t / 'bin').mkdir()
+        for name, text in (('claude', CLAUDE), ('gh', GH)):
+            (self.t / 'bin' / name).write_text(text)
+            (self.t / 'bin' / name).chmod(0o755)
+        self.env = {**os.environ, 'T': str(self.t), 'PATH': f'{self.t}/bin:{os.environ["PATH"]}', 'RAG_HOME': f'{self.t}/rag', 'GITHUB_WAIT': '0', 'GITHUB_TRIES': '2',
+                    'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t.test', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t.test'}
+        self.sh('git init -q --bare origin.git && git init -q -b main shop && cd shop && git remote add origin ../origin.git && mkdir src && echo "// page" > src/page.js', self.t)
+        self.run_pipeline('setup')
+        self.sh('git add -A && git commit -qm first')
+        self.settings()
+
+    def settings(self, checks="('true')", lint=''):
+        (self.main / '.pipeline/config.sh').write_text(f"BASE=main\nCHECKS={checks}\nLINT_COUNT='{lint}'\nCODE_PATHS=(src)\nRISKY='payment'\n")
+
+    def sh(self, command, folder=None):
+        return subprocess.run(['bash', '-c', command], cwd=folder or self.main, env=self.env, check=True, capture_output=True, text=True).stdout
+
+    def run_pipeline(self, *args, **env):
+        done = subprocess.run([KIT / 'pipeline.sh', *args], cwd=self.main, env={**self.env, **env}, capture_output=True, text=True, timeout=60)
+        self.out = done.stdout + done.stderr
+        return done.returncode
+
+    def queue(self, *items):
+        (self.main / '.pipeline/queue.txt').write_text('# the list\n' + '\n'.join(items) + '\n')
+
+    def lines(self, name):
+        file = self.t / name
+        return file.read_text().split('\n')[:-1] if file.exists() else []
+
+    def done(self):
+        return (self.main / '.pipeline/done.txt').read_text().split()
+
+    def test_safe_tickets_are_tested_together_and_a_risky_one_at_once(self):
+        self.queue('1', '2', '# 9', '3', '4', '5')
+        self.assertEqual(self.run_pipeline('run', '4', FAKE='4:build:risky'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'hunt 2', 'build 3', 'hunt 3', 'test run', 'build 4', 'hunt 4', 'test run'])
+        self.assertEqual(self.done(), ['1', '2', '3', '4'])
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)  # The last one is not left untested
+        self.assertEqual(self.lines('calls')[-3:], ['build 5', 'hunt 5', 'test run'])
+        self.assertEqual(self.lines('left-over'), [])
+        self.assertIn('Start with', '\n'.join(self.lines('prompt-build-2')))
+        self.assertEqual(self.sh('git status --porcelain; git branch --show-current').strip(), 'main')  # The own folder stays as it was
+        self.assertEqual(self.sh('git ls-remote --heads origin | grep -vc test-run/ || true').strip(), '0')
+
+    def test_waiting_tickets_are_tested_when_the_last_one_has_no_code(self):
+        self.queue('1', '2')
+        self.assertEqual(self.run_pipeline('run', FAKE='2:build:nocode'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'test run'])
+
+    def test_a_failed_test_goes_back_to_claude_once(self):
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run', GH_FAILS='1'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'test run', 'hunt 1', 'test run'])
+        self.assertIn('button is gone', '\n'.join(self.lines('prompt-hunt-1')))
+
+    def test_stops_when_tests_fail_twice_or_github_does_not_answer(self):
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run', GH_FAILS='2'), 1)
+        self.assertEqual(self.done(), [])
+        self.assertEqual(self.run_pipeline('run', GH_OFF='1'), 1)
+        self.assertIn('did not start the tests', self.out)
+        self.assertEqual(self.done(), [])
+
+    def test_does_not_believe_claude(self):
+        for does, reason in (('unskilled', 'was not loaded'), ('dirty', 'not everything was committed'), ('silent', 'no result'), ('blocked', 'is blocked'), ('crash', 'ended with an error')):
+            with self.subTest(does):
+                self.setUp()
+                self.queue('1')
+                self.assertEqual(self.run_pipeline('run', FAKE=f'1:build:{does}'), 1)
+                self.assertIn(reason, self.out)
+                self.assertEqual(self.done(), [])
+
+    def test_refuses_leftovers_failing_checks_and_new_lint_warnings(self):
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run', FAKE='1:build:todo'), 1)
+        self.assertIn('Left-over', self.out)
+        self.setUp()
+        self.queue('1')
+        self.settings(checks="('true' 'grep -q nothing src/page.js')")
+        self.assertEqual(self.run_pipeline('run'), 1)
+        self.assertIn('this check fails: grep -q nothing', self.out)
+        self.setUp()
+        self.queue('1')
+        self.settings(lint='grep -c "//" src/page.js')
+        self.assertEqual(self.run_pipeline('run'), 1)
+        self.assertIn('warnings, before it had 1', self.out)
+
+    def test_goes_on_where_it_stopped(self):
+        self.queue('1', '2')
+        self.assertEqual(self.run_pipeline('run', FAKE='1:hunt:crash'), 1)
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)
+        self.assertEqual(self.lines('calls')[:4], ['build 1', 'hunt 1', 'hunt 1', 'build 2'])
+
+
+if __name__ == '__main__':
+    unittest.main()
