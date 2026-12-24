@@ -3,7 +3,8 @@
 
     bench.py <git folder> <cases.json> <work folder> [all|tune|check] ['{"path": 1}' ...]
 
-cases.json: [{"commit": "abc123", "task": "the text of the ticket"}]. The index is made from the code before the commit.
+cases.json: [{"commit": "abc123", "task": "the text of the ticket", "base": "optional first commit"}].
+The index is made from the code before the base commit (or before the commit when base is omitted).
 With BENCH_VECTORS='{"server": ..., "model": ...}' (as "vectors" in rag.json) it also measures search by meaning, also with
 the settings "vectors": 0 and "piece": 0. All cases share one file with vectors, because they share most pieces.
 """
@@ -28,13 +29,23 @@ def shared(work):
     return Path(work) / f'{Path(VECTORS["model"]).name}.sqlite'
 
 
+def case_base(case):
+    """Git ref for the pre-ticket state: before the base commit, or the target commit's parent."""
+    return f"{case.get('base') or case['commit']}^"
+
+
+def case_folder(work, case):
+    key = f"{case['base']}-{case['commit']}" if case.get('base') else case['commit']
+    return Path(work) / key.replace('/', '_')
+
+
 def prepare(job):
     repo, case, work, _ = job
-    folder = Path(work) / case['commit']
+    folder = case_folder(work, case)
     if not (folder / 'rag.json').exists():  # HEAD is the commit before, so the history knows nothing of the work itself
         folder.mkdir(parents=True, exist_ok=True)
         git(folder, 'clone', '-q', '--shared', '--no-checkout', repo, 'code')
-        git(folder / 'code', 'checkout', '-q', '--detach', case['commit'] + '^')
+        git(folder / 'code', 'checkout', '-q', '--detach', case_base(case))
         (folder / 'rag.json').write_text(json.dumps({'sources': [{'name': 'app', 'path': 'code', 'skip': ['.scratch']}]}))
     project = rag.Project(folder / 'rag.json')
     if not project.database.exists():
@@ -70,13 +81,13 @@ def embed(projects, cases, work):
 
 def measure(job):
     repo, case, work, settings = job
-    project, folder = prepare(job), Path(work) / case['commit']
+    project = prepare(job)
     project.vectors = VECTORS
     with rag.Index(project) as index:
         if VECTORS:
             index.use_shared_vectors(shared(work), case['task'])
-        changed = git(repo, 'diff', '--name-only', '--diff-filter=M', case['commit'] + '^', case['commit']).decode().split()
-        changed = [p for p in changed if rag.kind_of(p) == 'code' and (folder / 'code' / p).is_file()]
+        changed = git(repo, 'diff', '--name-only', '--diff-filter=AM', case_base(case), case['commit']).decode().splitlines()
+        changed = [p for p in changed if p and rag.kind_of(p) == 'code']
         results = []
         for values in settings:
             rag.W.update({**DEFAULTS, **values})
