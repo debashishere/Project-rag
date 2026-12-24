@@ -1,4 +1,4 @@
-import os, shutil, subprocess, sys, tempfile, unittest
+import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -103,6 +103,119 @@ class BenchTest(unittest.TestCase):
         _, single_changed, _, single_results = bench.measure((str(self.repo), single_case, str(single_work), [{}]))
         self.assertEqual(single_changed, ['src/added_second.ts'])
         self.assertEqual(single_results[0][0], 0.0)
+
+    def test_measure_separates_file_list_recall_from_code_hunk_recall_by_budget(self):
+        big_body_a = '\n'.join(f'  const stepA{i} = "claimAlphaToken_{i}_padding";' for i in range(8))
+        big_body_b = '\n'.join(f'  const stepB{i} = "claimBetaToken_{i}_padding_text_value";' for i in range(40))
+        self.write('src/alpha.ts', f'export function alphaClaim() {{\n{big_body_a}\n  return 1;\n}}\n')
+        self.write('src/beta.ts', f'export function betaClaim() {{\n{big_body_b}\n  return 2;\n}}\n')
+        self.git('commit', '-qam', 'expand alpha and beta bodies')
+
+        self.write('src/alpha.ts', f'export function alphaClaim() {{\n{big_body_a}\n  return 10;\n}}\n')
+        self.write('src/beta.ts', f'export function betaClaim() {{\n{big_body_b}\n  return 20;\n}}\n')
+        self.git('commit', '-qam', 'update alpha and beta')
+        target = self.head()
+
+        case = {'commit': target, 'task': 'alphaClaim betaClaim'}
+        tight_work = self.root / 'work_tight'
+        tight_work.mkdir()
+        _, changed, _, tight_results = bench.measure((str(self.repo), case, str(tight_work), [{}], 400))
+        self.assertEqual(sorted(changed), ['src/alpha.ts', 'src/beta.ts'])
+        self.assertEqual(len(tight_results[0]), 7)
+        self.assertEqual(tight_results[0][5], 1.0)
+        self.assertEqual(tight_results[0][6], 0.5)
+
+        wide_work = self.root / 'work_wide'
+        wide_work.mkdir()
+        _, _, _, wide_results = bench.measure((str(self.repo), case, str(wide_work), [{}], 8000))
+        self.assertEqual(wide_results[0][5], 1.0)
+        self.assertEqual(wide_results[0][6], 1.0)
+
+    def test_cli_positional_invocation_defaults_to_8000_and_reports_seven_metrics(self):
+        self.write('src/alpha.ts', 'export function alphaClaim() {\n  return 10;\n}\n')
+        self.git('commit', '-qam', 'update alpha')
+        c1 = self.head()
+        self.write('src/beta.ts', 'export function betaClaim() {\n  return 20;\n}\n')
+        self.git('commit', '-qam', 'update beta')
+        c2 = self.head()
+
+        cases_file = self.root / 'cases.json'
+        cases_file.write_text(json.dumps([
+            {'name': 'c1', 'commit': c1, 'task': 'alphaClaim'},
+            {'name': 'c2', 'commit': c2, 'task': 'betaClaim'},
+        ]))
+        bench_py = Path(__file__).parent.parent / 'bench.py'
+
+        proc = subprocess.run(
+            [sys.executable, str(bench_py), str(self.repo), str(cases_file), str(self.work), 'all', '{}', '{"path": 1}'],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn('pack of 8000: file list / code', proc.stdout)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertTrue(any(line.startswith('    better, worse, equal:') and len(line.split()) == 10 for line in lines), proc.stdout)
+
+        tune_work = self.root / 'work_tune'
+        tune_work.mkdir()
+        tune_proc = subprocess.run(
+            [sys.executable, str(bench_py), str(self.repo), str(cases_file), str(tune_work), 'tune'],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn('c1', tune_proc.stdout)
+        self.assertNotIn('c2', tune_proc.stdout)
+        self.assertIn('pack of 8000: file list / code', tune_proc.stdout)
+
+    def test_cli_budget_config_and_single_setting_distinguishes_cutoff_from_missed(self):
+        big_body_a = '\n'.join(f'  const stepA{i} = "claimAlphaToken_{i}_padding";' for i in range(8))
+        big_body_b = '\n'.join(f'  const stepB{i} = "claimBetaToken_{i}_padding_text_value";' for i in range(40))
+        self.write('src/alpha.ts', f'export function alphaClaim() {{\n{big_body_a}\n  return 1;\n}}\n')
+        self.write('src/beta.ts', f'export function betaClaim() {{\n{big_body_b}\n  return 2;\n}}\n')
+        self.git('commit', '-qam', 'expand alpha and beta bodies')
+
+        self.write('src/alpha.ts', f'export function alphaClaim() {{\n{big_body_a}\n  return 10;\n}}\n')
+        self.write('src/beta.ts', f'export function betaClaim() {{\n{big_body_b}\n  return 20;\n}}\n')
+        self.write('src/delta.ts', 'export function brandNewDelta() {\n  return 99;\n}\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'update alpha and beta, add delta')
+        target = self.head()
+
+        cases_file = self.root / 'cases.json'
+        cases_file.write_text(json.dumps([{'name': 't9', 'commit': target, 'task': 'alphaClaim betaClaim'}]))
+        bench_py = Path(__file__).parent.parent / 'bench.py'
+
+        env_tight = {**os.environ, 'BENCH_BUDGET': '400'}
+        tight_work = self.root / 'work_cli_tight'
+        tight_work.mkdir()
+        tight_proc = subprocess.run(
+            [sys.executable, str(bench_py), str(self.repo), str(cases_file), str(tight_work)],
+            env=env_tight,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn('pack of 400: file list / code', tight_proc.stdout)
+        case_line = next(line for line in tight_proc.stdout.splitlines() if line.startswith('t9'))
+        self.assertIn(' 1 of  3 packed ( 2 ranked)', case_line)
+        self.assertIn('budget cutoff: beta.ts', case_line)
+        self.assertIn('missed: delta.ts', case_line)
+
+        wide_work = self.root / 'work_cli_wide'
+        wide_work.mkdir()
+        wide_proc = subprocess.run(
+            [sys.executable, str(bench_py), '--budget', '8000', str(self.repo), str(cases_file), str(wide_work)],
+            env=env_tight,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn('pack of 8000: file list / code', wide_proc.stdout)
+        wide_case_line = next(line for line in wide_proc.stdout.splitlines() if line.startswith('t9'))
+        self.assertIn(' 2 of  3 packed ( 2 ranked)', wide_case_line)
+        self.assertNotIn('budget cutoff:', wide_case_line)
+        self.assertIn('missed: delta.ts', wide_case_line)
 
 
 if __name__ == '__main__':
