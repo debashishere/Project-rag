@@ -58,6 +58,7 @@ case "${1:-help}" in
     echo "Done: $(grep -c . "$RUN/done.txt") of $(items | grep -c .)"
     items | while read -r i; do grep -qxF "$i" "$RUN/done.txt" && echo "  done        $i" || { [ -f "$RUN/start-of-$i" ] && echo "  unfinished  $i" || echo "  -           $i"; }; done
     [ -s "$RUN/untested.txt" ] && echo "Built, tests wait for the next ones: $(tr '\n' ' ' < "$RUN/untested.txt")"
+    [ -s "$RUN/testing" ] && echo "Tests run on GitHub: up to $(cut -d' ' -f1 "$RUN/testing")"
     echo "Last in the journal:"; grep '^- ' "$RUN/JOURNAL.md" | tail -3
     exit 0 ;;
   stop) touch "$RUN/stop"; echo "It will stop after the ticket that is running now."; exit 0 ;;
@@ -180,16 +181,44 @@ refused() { sed 's/^/    /' "$RUN/gate-$ITEM"; journal "$1 **refused**. Log: $2"
 gate() {
   local log=$RUN/logs/$ITEM-gate-$(date +%m%d-%H%M%S).log code
   if ! "$KIT/gate.sh" "$BUILD" "$START" "$log" "$(cat "$RUN/lint-of-$ITEM" 2>/dev/null)" "$LINT_COUNT" "${CODE_PATHS[@]}" > "$RUN/gate-$ITEM"; then refused "code check" "$log"; return 1; fi
+  running "$log" || return 1
   if ! must_test; then
+    grep -qxF "$ITEM" "$RUN/untested.txt" || echo "$ITEM" >> "$RUN/untested.txt"
     rm -f "$RUN/gate-$ITEM"; journal "code check passed. Safe change: its tests run on GitHub together with the next ones"; return 0
   fi
-  say "$ITEM: every test on GitHub, for$(sed 's/^/ /' "$RUN/untested.txt" | tr -d '\n') $ITEM"
-  "$KIT/github.sh" "$BUILD" "$ITEM" "$log" > "$RUN/gate-$ITEM"; code=$?
-  case $code in
-    0) rm -f "$RUN/gate-$ITEM"; : > "$RUN/untested.txt"; rm -f "$RUN/must-test"; journal "every test passed on GitHub"; return 0 ;;
-    1) touch "$RUN/must-test"; refused "tests on GitHub" "$log"; return 1 ;;
-    *) local why; why=$(head -1 "$RUN/gate-$ITEM"); rm -f "$RUN/gate-$ITEM"; stop_with "$ITEM: $why" ;;
-  esac
+  if [ -e "$RUN/must-test" ] || [ "$LEFT" -eq 1 ] || [ "$(items | tail -1)" = "$ITEM" ]; then # A repair, or nothing to do meanwhile
+    say "$ITEM: every test on GitHub, for$(sed 's/^/ /' "$RUN/untested.txt" | tr -d '\n') $ITEM"
+    start_tests "$log"; running "$log"; return
+  fi
+  say "$ITEM: every test on GitHub. The next ticket starts meanwhile"
+  start_tests "$log"; rm -f "$RUN/gate-$ITEM"
+}
+
+# The tests that run on GitHub while the next ticket is built. $RUN/testing holds the ticket and its commit
+start_tests() {
+  local sha; sha=$(git -C "$BUILD" rev-parse HEAD)
+  "$KIT/github.sh" "$BUILD" "$ITEM" "$1" "$sha" start > "$RUN/gate-$ITEM" || no_answer
+  echo "$ITEM $sha" > "$RUN/testing"
+  : > "$RUN/untested.txt" # They are part of this work
+  journal "tests started on GitHub"
+}
+no_answer() { local why; why=$(head -1 "$RUN/gate-$ITEM"); rm -f "$RUN/gate-$ITEM"; stop_with "$ITEM: $why"; }
+
+# Waits for them. When they failed, the ticket of now repairs it, because it stands on that work
+running() {
+  [ -s "$RUN/testing" ] || return 0
+  local tested sha code; read -r tested sha < "$RUN/testing"
+  "$KIT/github.sh" "$BUILD" "$tested" "$1" "$sha" > "$RUN/gate-$ITEM"; code=$?
+  [ $code -eq 2 ] && no_answer
+  rm -f "$RUN/testing"
+  if [ $code -eq 0 ]; then
+    rm -f "$RUN/gate-$ITEM" "$RUN/must-test"
+    journal "every test passed on GitHub, up to $(name "$tested")"; return 0
+  fi
+  touch "$RUN/must-test"
+  [ "$tested" = "$ITEM" ] || { printf '%s\n' "These tests ran on the work up to $(name "$tested"), before $(name "$ITEM"):" | cat - "$RUN/gate-$ITEM" > "$RUN/gate.new"; mv "$RUN/gate.new" "$RUN/gate-$ITEM"; }
+  refused "tests on GitHub, up to $(name "$tested")," "$1"
+  return 1
 }
 
 # Safe changes wait for each other, at most $BUNDLE of them. A change that could hurt a client is tested at once.
@@ -241,7 +270,6 @@ while [ "$LEFT" -gt 0 ]; do
       fi ;;
   esac
 
-  case $ITEM in TESTS*) ;; *) [ "$(git -C "$BUILD" rev-parse HEAD)" = "$START" ] || grep -q "| $(name "$ITEM") | every test passed" "$RUN/JOURNAL.md" || echo "$ITEM" >> "$RUN/untested.txt" ;; esac
   echo "$ITEM" >> "$RUN/done.txt"
   journal "**done** on \`$BRANCH\`, $(git -C "$BUILD" rev-list --count "$START"..HEAD) commits, last $(git -C "$BUILD" rev-parse --short HEAD)"
   LEFT=$((LEFT - 1))
@@ -249,10 +277,15 @@ while [ "$LEFT" -gt 0 ]; do
   ITEM=
 done
 
-# Only when the last ticket changed no code and safe ones were still waiting
+# What GitHub still tests, and safe tickets that were still waiting because the last one changed no code
+LOG=$RUN/logs/rest-$(date +%m%d-%H%M%S).log
+if [ -s "$RUN/testing" ]; then
+  read -r ITEM _ < "$RUN/testing"
+  say "Waiting for the tests on GitHub, up to $ITEM"
+  running "$LOG" || stop_with "$ITEM: its tests failed. The next run repairs it. Log: $LOG"
+fi
 if [ -s "$RUN/untested.txt" ]; then
-  say "Every test on GitHub, for $(tr '\n' ' ' < "$RUN/untested.txt")"
   ITEM=$(tail -1 "$RUN/untested.txt")
-  "$KIT/github.sh" "$BUILD" rest "$RUN/logs/rest-$(date +%m%d-%H%M%S).log" || stop_with "the tests of the waiting tickets did not pass"
-  : > "$RUN/untested.txt"; journal "every test passed on GitHub"
+  say "Every test on GitHub, for $(tr '\n' ' ' < "$RUN/untested.txt")"
+  start_tests "$LOG"; running "$LOG" || stop_with "$ITEM: its tests failed. The next run repairs it. Log: $LOG"
 fi

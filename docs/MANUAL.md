@@ -24,8 +24,10 @@ It is not for tickets that still need a decision, a design talk or a login that 
 2. **Build.** A new Claude with an empty context builds it, with the skill `solid-code`.
 3. **Bug hunt.** A second new Claude attacks the work with the skill `bug-hunt`, and fixes what it can prove.
 4. **Code check.** A script looks at the added code: leftover logging, TODO, switched-off tests, deleted tests, keys, new lint warnings.
-5. **Tests on GitHub.** The work is pushed to a branch `test-run/...`. A risky ticket is tested at once, safe ones together, up to three.
-6. **Failed?** Claude gets the report and one more try. If that fails too, the pipeline stops and tells you.
+5. **Tests on GitHub.** The work is pushed to a branch `test-run/...`. A risky ticket is tested at once, safe ones together, up to three. The next ticket starts meanwhile, so nobody waits.
+6. **Failed?** Claude gets the report and one more try, as part of the ticket it is working on by then. If that fails too, the pipeline stops and tells you.
+
+So "done" in the list can mean "built, tests still running". `pipeline.sh status` shows it, and a run never ends before the last tests have answered.
 
 Every ticket gets its own branch `feat/ticket-<number>`, on top of the one before. Nothing is merged, and only `test-run/...` branches are pushed. You decide what goes into your main branch.
 
@@ -117,6 +119,7 @@ Look for "Please confirm" in the results: there Claude had to choose a rule that
 | Message | What to do |
 | --- | --- |
 | `is blocked` | Read the named result file. Mostly a decision or a permission is missing. Change the ticket, then `run` |
+| `its tests failed` | The last tests of a run failed. The next `run` repairs it first |
 | `refused twice` | The tests or the code check failed two times. The journal names the reasons |
 | `GitHub did not start the tests` | Check the Actions tab, your free minutes, and that the workflow is on the `BASE` branch with `test-run/**` |
 | `Claude ended with an error` | Usage limit or network. Wait, then `run` |

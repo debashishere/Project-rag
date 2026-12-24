@@ -76,7 +76,7 @@ class PipelineTest(unittest.TestCase):
     def test_safe_tickets_are_tested_together_and_a_risky_one_at_once(self):
         self.queue('1', '2', '# 9', '3', '4', '5', '6')
         self.assertEqual(self.run_pipeline('run', '5', FAKE='4:build:risky'), 0, self.out)
-        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'hunt 2', 'build 3', 'hunt 3', 'test run', 'build 4', 'hunt 4', 'test run', 'build 5', 'hunt 5', 'test run'])
+        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'hunt 2', 'build 3', 'hunt 3', 'build 4', 'hunt 4', 'test run', 'build 5', 'hunt 5', 'test run', 'test run'])
         self.assertEqual(self.done(), ['1', '2', '3', '4', '5'])
         self.assertEqual(self.run_pipeline('run'), 0, self.out)  # The last one is not left untested
         self.assertEqual(self.lines('calls')[-3:], ['build 6', 'hunt 6', 'test run'])
@@ -84,6 +84,21 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('Start with', '\n'.join(self.lines('prompt-build-2')))
         self.assertEqual(self.sh('git status --porcelain; git branch --show-current').strip(), 'main')  # The own folder stays as it was
         self.assertEqual(self.sh('git ls-remote --heads origin | grep -vc test-run/ || true').strip(), '0')
+
+    def test_the_next_ticket_starts_while_github_tests_and_repairs_a_failure(self):
+        self.queue('1', '2', '3')
+        self.assertEqual(self.run_pipeline('run', FAKE='1:build:risky 2:build:risky', GH_FAILS='1'), 0, self.out)
+        # The answer for 1 comes after 2 is built. It is red, so 2 repairs it and is tested before 3 starts
+        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'hunt 2', 'test run', 'hunt 2', 'test run', 'build 3', 'hunt 3', 'test run'])
+        self.assertIn('before #2', '\n'.join(self.lines('prompt-hunt-2')))
+        self.assertEqual(self.done(), ['1', '2', '3'])
+
+    def test_a_failure_of_the_last_tests_is_told_and_repaired_later(self):
+        self.queue('1', '2', '3')
+        self.assertEqual(self.run_pipeline('run', '2', FAKE='1:build:risky 2:build:nocode', GH_FAILS='1'), 1)
+        self.assertIn('its tests failed', self.out)
+        self.assertEqual(self.run_pipeline('run', GH_FAILS='1'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'test run', 'build 3', 'hunt 3', 'test run'])
 
     def test_waiting_tickets_are_tested_when_the_last_one_has_no_code(self):
         self.queue('1', '2')

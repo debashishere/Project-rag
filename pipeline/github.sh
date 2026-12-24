@@ -1,20 +1,23 @@
 #!/bin/bash
 # Pushes the work to a test branch, lets GitHub run every test, and prints what failed.
-#   github.sh <build folder> <name> <log file>
+#   github.sh <build folder> <name> <log file> [commit]     waits for the answer
+#   github.sh <build folder> <name> <log file> <commit> start   only starts the tests
 # Only branches called test-run/... are pushed. Ends with 0 passed, 1 tests failed, 2 GitHub gave no answer.
 set -uo pipefail
 BUILD=$1 NAME=$2 LOG=$3
 RUN=$(cd "$(dirname "$0")" && pwd)
 cd "$BUILD" || exit 2
-SHA=$(git rev-parse HEAD)
+SHA=$(git rev-parse "${4:-HEAD}")
 find_run() { gh run list --branch "test-run/$NAME" --commit "$SHA" --workflow "$WORKFLOW" --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>>"$LOG"; }
 
 ID=$(find_run) # The same work may have been sent before a stop
 if [ -z "$ID" ]; then
-  git push -q origin "HEAD:refs/heads/test-run/$NAME" 2>>"$LOG" || { echo "The push to test-run/$NAME failed. See $LOG"; exit 2; }
+  git push -q origin "$SHA:refs/heads/test-run/$NAME" 2>>"$LOG" || { echo "The push to test-run/$NAME failed. See $LOG"; exit 2; }
   for _ in $(seq "${GITHUB_TRIES:-24}"); do ID=$(find_run); [ -n "$ID" ] && break; sleep "${GITHUB_WAIT:-5}"; done
 fi
 [ -n "$ID" ] || { echo "GitHub did not start the tests. Minutes used up? See https://github.com/settings/billing"; exit 2; }
+
+[ "${5:-}" = start ] && exit 0
 
 STATE=
 for _ in $(seq 160); do
