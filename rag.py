@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Finds the pieces of a project that matter for one task, so an AI reads less. See README.md."""
-import argparse, fnmatch, hashlib, json, math, os, re, sqlite3, subprocess, sys
+import argparse, fnmatch, hashlib, http.client, json, math, operator, os, re, socket, sqlite3, subprocess, sys, tempfile, time
+from array import array
 from collections import Counter
 from pathlib import Path
 
@@ -19,11 +20,15 @@ NAME = re.compile(r'(?:function|class|interface|type|enum|const|let|var|def|func
 
 
 # How much each sign counts when files are ranked. Measured with bench.py, see README.md
-W = {'title': 3, 'terms': 20, 'k': 2, 'b': 0.3, 'path': 0.5, 'commits': 30, 'many': 0.5, 'history': 0.6, 'often': 0.3, 'together': 0.4, 'imports': 0.6, 'seeds': 10}
+W = {'title': 3, 'terms': 20, 'k': 2, 'b': 0.3, 'path': 0.5, 'commits': 30, 'many': 0.5, 'history': 0.6, 'often': 0.3, 'together': 0.4, 'imports': 0.6, 'seeds': 10, 'vectors': 1.5, 'piece': 2}
 
 
 class Problem(Exception):
     """Something the user can repair. Shown without a stack trace."""
+
+
+class NoVectors(Exception):
+    """The model gives no vectors. The search goes on with keywords."""
 
 
 def words(text):
@@ -60,6 +65,9 @@ class Project:
             raise Problem(f'{self.file}: two sources have the same name')
         self.name = data.get('name') or self.file.parent.name
         self.skip = data.get('skip', [])
+        self.vectors = data.get('vectors')
+        if self.vectors and not (isinstance(self.vectors, dict) and self.vectors.get('server') and self.vectors.get('model')):
+            raise Problem(f'{self.file}: "vectors" needs "server" (llama-server) and "model" (a .gguf file)')
         key = hashlib.sha1(str(self.file).encode()).hexdigest()[:10]
         home = Path(os.environ.get('RAG_HOME', '~/.cache/project-rag')).expanduser()
         self.database = home / f'{re.sub(r"[^A-Za-z0-9]+", "-", self.name)}-{key}.sqlite'
@@ -136,6 +144,119 @@ def pieces(path, text):
                 result.append((first + 1, last, ', '.join(names)[:200], body))
         start = None
     return result
+
+
+# ---- Vectors: search by meaning, only when rag.json has "vectors"
+
+MAX_TEXT = 4000  # Letters of a piece that the model reads
+dot = getattr(math, 'sumprod', None) or (lambda a, b: sum(map(operator.mul, a, b)))
+
+
+class Model:
+    """The model in a llama-server of our own. It listens on a private socket file, not on a port, and ends with us."""
+    # The shell waits for the end of its input. That comes when we close it, and also when we are killed
+    SHELL = 'exec 3<&0; "$@" </dev/null & server=$!; { read -r _ <&3; kill $server; } & wait $server'
+
+    def __init__(self, project, seconds):
+        self.settings, self.end = project.vectors, time.monotonic() + seconds
+        self.server, self.model = ((project.file.parent / Path(self.settings[k]).expanduser()).resolve() for k in ('server', 'model'))
+
+    def __enter__(self):
+        for file in (self.server, self.model):
+            if not file.is_file():
+                raise NoVectors(f'{file} does not exist')
+        self.dir = tempfile.TemporaryDirectory(prefix='rag-')
+        self.socket = f'{self.dir.name}/s.sock'
+        command = [self.server, '-m', self.model, '--host', self.socket, '--offline', '--embedding', '-np', '4', '-c', '8192', '-b', '2048', '-ub', '2048']
+        if self.settings.get('pooling'):
+            command += ['--pooling', self.settings['pooling']]
+        self.process = subprocess.Popen(['/bin/sh', '-c', self.SHELL, 'sh', *map(str, command)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            while self.ask('GET', '/health')[0] != 200:
+                if self.process.poll() is not None:
+                    raise NoVectors('the model does not start')
+                time.sleep(0.05)
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.process.stdin.close()
+        try:
+            self.process.wait(5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+        self.dir.cleanup()
+
+    def ask(self, method, path, data=None):
+        left = self.end - time.monotonic()
+        if left <= 0:
+            raise NoVectors('the model is too slow')
+        web = http.client.HTTPConnection('localhost')
+        web.sock = socket.socket(socket.AF_UNIX)
+        web.sock.settimeout(left)
+        try:
+            web.sock.connect(self.socket)
+            web.request(method, path, json.dumps(data) if data else None, {'Content-Type': 'application/json'})
+            answer = web.getresponse()
+            return answer.status, answer.read()
+        except socket.timeout:
+            raise NoVectors('the model is too slow')
+        except (OSError, http.client.HTTPException):
+            if data:
+                raise NoVectors('the model stopped')
+            return 0, b''  # Not ready yet
+        finally:
+            web.close()
+
+    def embed(self, texts):
+        status, answer = self.ask('POST', '/v1/embeddings', {'input': texts})
+        if status == 200:
+            try:
+                return [array('f', d['embedding']) for d in sorted(json.loads(answer)['data'], key=lambda d: d['index'])]
+            except (ValueError, KeyError, TypeError):
+                raise NoVectors('the model gives no usable answer')
+        if len(texts) > 1:  # One text is too long for the model: find it
+            return [v for t in texts for v in self.embed([t])]
+        if len(texts[0]) < 200:
+            raise NoVectors(f'the model refuses a text (HTTP {status})')
+        return self.embed([texts[0][:len(texts[0]) // 2]])
+
+
+def vector_texts(db, settings):
+    """{piece: (key, text)}. The same text and model give the same key, so nothing is embedded twice."""
+    model = f'{Path(settings["model"]).name} {settings.get("pooling")} '
+    result = {}
+    for piece, path, title, body in db.execute('SELECT p.id, f.path, p.title, p.body FROM pieces p JOIN files f ON f.id = p.file'):
+        text = f'{path}\n{title}\n{body}'[:MAX_TEXT]
+        result[piece] = hashlib.sha1((model + text).encode()).hexdigest(), text
+    return result
+
+
+def forget_vectors(db, project):
+    """Removed text also loses its vectors. Gives the texts that still need one: {key: text}."""
+    db.execute('CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, vector BLOB)')
+    wanted = dict(vector_texts(db, project.vectors).values()) if project.vectors else {}
+    known = {key for key, in db.execute('SELECT key FROM vectors')}
+    db.executemany('DELETE FROM vectors WHERE key = ?', [(key,) for key in known - wanted.keys()])
+    return {key: text for key, text in wanted.items() if key not in known}
+
+
+def add_vectors(db, project, missing, seconds):
+    """Embeds and saves in small steps: what is done stays done. Gives the number of new vectors."""
+    todo, done = sorted(missing, key=lambda key: len(missing[key])), 0  # Similar lengths together are faster
+    with Model(project, seconds) as model:
+        while done < len(todo):
+            keys = todo[done:done + 16]
+            try:
+                vectors = model.embed([missing[k] for k in keys])
+            except NoVectors as err:
+                raise NoVectors(f'{err}. {len(todo) - done} of {len(todo)} new pieces have no vector yet, the next "rag index" goes on')
+            with db:
+                db.executemany('INSERT OR REPLACE INTO vectors VALUES (?, ?)', [(k, v.tobytes()) for k, v in zip(keys, vectors)])
+            done += len(keys)
+    return done
 
 
 # ---- The index
@@ -218,7 +339,7 @@ def index_history(db, source, folder):
         db.execute('INSERT INTO history (rowid, body) VALUES (?, ?)', (row, ' '.join(words(re.sub(r'(?m)^[\w-]+-by:.*', '', message)))))
 
 
-def index(project):
+def index(project, seconds=None):
     for source in project.sources:
         project.folder(source)  # A wrong path must not empty the index
     db = connect(project, must_exist=False)
@@ -262,6 +383,12 @@ def index(project):
             index_links(db)
         if count.keys() & {'changed', 'removed'}:  # Otherwise the words of old text stay in the file
             db.execute("INSERT INTO search (search) VALUES ('optimize')")
+        missing = forget_vectors(db, project)
+    if missing:
+        try:
+            count['new vectors'] = add_vectors(db, project, missing, seconds or project.vectors.get('seconds', 60))
+        except NoVectors as err:
+            print(f'rag: vectors: {err}', file=sys.stderr)
     return count
 
 
@@ -272,6 +399,8 @@ class Index:
         self.project = project
         self.db = connect(project)
         self.total = self.db.execute('SELECT count(*) FROM pieces').fetchone()[0]
+        self.asked = {}  # The vector of each text, so that one pack asks the model once
+        self.vectors = None  # Read at the first question
 
     def hits(self, term, column=''):
         return self.db.execute('SELECT count(*) FROM search WHERE search MATCH ?', (f'{column}"{term}"',)).fetchone()[0]
@@ -286,6 +415,40 @@ class Index:
         for term in set(words(text.strip().split('\n')[0])) & weight.keys():
             weight[term] *= W['title']
         return {t: weight[t] for t in sorted(weight, key=weight.get, reverse=True)[:most]}
+
+    def query_vector(self, text):
+        """The vector of a task, or None with a warning."""
+        if text not in self.asked:
+            self.asked[text] = None
+            try:
+                with Model(self.project, 20) as model:
+                    self.asked[text] = model.embed([(self.project.vectors.get('query', '') + text)[:MAX_TEXT]])[0]
+            except NoVectors as err:
+                print(f'rag: keywords only: {err}', file=sys.stderr)
+        return self.asked[text]
+
+    def near(self, text, kinds=(), sources=()):
+        """{piece: how near its meaning is}, from 0 for the farthest to 1 for the nearest. Empty without vectors."""
+        if not self.project.vectors or not text.strip():
+            return {}
+        if self.vectors is None:
+            try:
+                saved = dict(self.db.execute('SELECT key, vector FROM vectors'))
+            except sqlite3.OperationalError:  # Switched on after the last index
+                saved = {}
+            keys = vector_texts(self.db, self.project.vectors)
+            self.vectors = {piece: array('f', saved[key]) for piece, (key, _) in keys.items() if key in saved}
+            if len(self.vectors) < 0.9 * self.total:  # Half of the vectors would hide the other half
+                print(f'rag: keywords only: {self.total - len(self.vectors)} of {self.total} pieces have no vector yet. Make them with: rag index --wait', file=sys.stderr)
+                self.vectors = {}
+        query = self.query_vector(text) if self.vectors else None
+        if not query:
+            return {}
+        about = self.db.execute('SELECT p.id, p.kind, f.source FROM pieces p JOIN files f ON f.id = p.file')
+        score = {piece: dot(query, self.vectors[piece]) for piece, kind, source in about
+                 if len(self.vectors.get(piece, ())) == len(query) and (not kinds or kind in kinds) and (not sources or source in sources)}
+        low, high = min(score.values(), default=0), max(score.values(), default=0)
+        return {piece: (value - low) / (high - low or 1) for piece, value in score.items()}
 
     def rank_files(self, text, kind='code'):
         """[(source, path)] of the files this task probably touches, best first."""
@@ -304,6 +467,12 @@ class Index:
         name = {i: key for key, i in ids.items()}
         top = max(score.values(), default=1)
         final = Counter({f: v / top for f, v in score.items()})
+        # The nearest piece of a file by meaning
+        near, owner = Counter(), dict(self.db.execute('SELECT id, file FROM pieces'))
+        for piece, value in self.near(text, [kind]).items():
+            near[owner[piece]] = max(near[owner[piece]], value)
+        for file, value in near.items():
+            final[file] += W['vectors'] * value
         # Files that changed together with similar words before
         similar, changes = Counter(), Counter()
         commits = {i: (s, json.loads(f)) for i, s, f in self.db.execute('SELECT id, source, files FROM commits')}
@@ -347,20 +516,28 @@ class Index:
 
     def search(self, text, kinds=(), sources=(), limit=10, per_file=3):
         terms = self.weights(text, 32)
-        if not terms:
-            return []
-        where, values = '', [' OR '.join(f'"{t}"' for t in terms)]
+        near = self.near(text, kinds, sources) if W['piece'] else {}
+        where, values = '', []
         for column, wanted in (('p.kind', kinds), ('f.source', sources)):
             if wanted:
                 where += f' AND {column} IN ({",".join("?" * len(wanted))})'
                 values += wanted
-        rows = self.db.execute(f'''
-            SELECT f.source, f.path, p.first, p.last, p.kind, p.title, p.body, bm25(search, 4.0, 3.0, 1.0) AS score
-            FROM search JOIN pieces p ON p.id = search.rowid JOIN files f ON f.id = p.file
-            WHERE search MATCH ?{where} ORDER BY score LIMIT 400''', values)
+        score = Counter()
+        if terms:
+            for piece, value in self.db.execute(f'''
+                    SELECT p.id, -bm25(search, 4.0, 3.0, 1.0) AS score
+                    FROM search JOIN pieces p ON p.id = search.rowid JOIN files f ON f.id = p.file
+                    WHERE search MATCH ?{where} ORDER BY score DESC LIMIT 400''', [' OR '.join(f'"{t}"' for t in terms), *values]):
+                score[piece] = value
+        if near:
+            top = max(score.values(), default=1) or 1
+            score = Counter({piece: value / top for piece, value in score.items()})
+            for piece in sorted(near, key=near.get, reverse=True)[:400]:
+                score[piece] += W['piece'] * near[piece]
         result, seen = [], Counter()
-        for row in rows:
-            hit = dict(zip(('source', 'path', 'first', 'last', 'kind', 'title', 'body', 'score'), row))
+        for piece, value in score.most_common():
+            row = self.db.execute('SELECT f.source, f.path, p.first, p.last, p.kind, p.title, p.body FROM pieces p JOIN files f ON f.id = p.file WHERE p.id = ?', (piece,)).fetchone()
+            hit = dict(zip(('source', 'path', 'first', 'last', 'kind', 'title', 'body', 'score'), (*row, value)))
             seen[hit['source'], hit['path']] += 1
             if seen[hit['source'], hit['path']] <= per_file:
                 result.append(hit)
@@ -388,7 +565,9 @@ class Index:
 
 def pack(index, task, budget, changed_source=None, changed=()):
     """The best pieces for one task, never more than the budget."""
-    out = ['# Context pack', '', 'Found by keyword search. It can miss something, and a file can have changed: open the real file before you change it.', '']
+    if changed:
+        task += '\n' + '\n'.join(changed)
+    out = ['# Context pack', '', f'Found by {"keywords and meaning" if index.near(task) else "keyword search"}. It can miss something, and a file can have changed: open the real file before you change it.', '']
     used = tokens('\n'.join(out))
     folders = {s['name']: index.project.folder(s) for s in index.project.sources}
 
@@ -402,7 +581,6 @@ def pack(index, task, budget, changed_source=None, changed=()):
         return True
 
     if changed:
-        task += '\n' + '\n'.join(changed)
         users = index.users_of(changed_source, set(changed))
         if users:
             add(['## Files that use the changed code', ''], budget)
@@ -422,7 +600,7 @@ def pack(index, task, budget, changed_source=None, changed=()):
 
     place = {key: n for n, key in enumerate(files)}
     code = [h for h in index.search(task, kinds=['code'], limit=400) if (h['source'], h['path']) in place]
-    code.sort(key=lambda h: h['score'] / (1 + place[h['source'], h['path']] / 10))  # A lower score is better
+    code.sort(key=lambda h: -h['score'] / (1 + place[h['source'], h['path']] / 10))
     left = budget - used
     docs = index.search(task, kinds=['doc'], limit=12, per_file=2)
     for title, found, limit in (('## Documents and notes', docs, used + left * 0.35), ('## Code', code, budget)):
@@ -442,7 +620,8 @@ def main():
     parser.add_argument('--config', default=os.environ.get('RAG_CONFIG', 'rag.json'), help='the settings of the project (default: rag.json here, or RAG_CONFIG)')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('init', help='write first settings for this folder')
-    commands.add_parser('index', help='read the project; later only what changed')
+    p = commands.add_parser('index', help='read the project; later only what changed')
+    p.add_argument('--wait', action='store_true', help='make all vectors now, however long it takes')
     p = commands.add_parser('search', help='find pieces')
     p.add_argument('text', nargs='+')
     p.add_argument('-n', type=int, default=8)
@@ -468,7 +647,7 @@ def main():
 
     project = Project(args.config)
     if args.command == 'index':
-        count = index(project)
+        count = index(project, 24 * 3600 if args.wait else None)
         print(', '.join(f'{n} {what}' for what, n in count.items()) or 'No files found. Check "sources"')
         return
     found = Index(project)

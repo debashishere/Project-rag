@@ -1,9 +1,31 @@
-import json, os, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, sqlite3, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 os.environ['RAG_HOME'] = tempfile.mkdtemp()
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import rag
+
+
+# Stands for llama-server: near texts are those about the same subject, whatever their words. It notes every text it gets
+FAKE = f'''#!{sys.executable}
+import http.server, json, os, pathlib, socketserver, sys
+here = pathlib.Path(__file__).parent
+(here / 'pid').write_text(str(os.getpid()))
+class Answer(http.server.BaseHTTPRequestHandler):
+    def reply(self, data):
+        self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(data).encode())
+    def do_GET(self):
+        self.reply({{}})
+    def do_POST(self):
+        texts = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['input']
+        with open(here / 'seen', 'a') as seen:
+            seen.write(''.join(json.dumps(t) + '\\n' for t in texts))
+        money = lambda t: any(w in t.lower() for w in ('money', 'reimburse'))
+        self.reply({{'data': [{{'index': i, 'embedding': [1.0, 0.0] if money(t) else [0.0, 1.0]}} for i, t in enumerate(texts)]}})
+    def address_string(self): return ''
+    def log_message(self, *a): pass
+socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host') + 1], Answer).serve_forever()
+'''
 
 
 class RagTest(unittest.TestCase):
@@ -89,6 +111,69 @@ class RagTest(unittest.TestCase):
         self.assertLess(ranked.index('src/beta.ts'), ranked.index('src/alpha.ts'))
         ranked = [p for _, p in rag.Index(self.project).rank_files('weather icons')]
         self.assertLess(ranked.index('src/alpha.ts'), ranked.index('src/beta.ts'))
+
+    def with_vectors(self, server=FAKE):
+        self.write('model/server', server)
+        (self.dir / 'model/server').chmod(0o700)
+        self.write('model/m.gguf', '')
+        self.write('rag.json', json.dumps({'sources': [{'name': 'app', 'path': '.', 'skip': ['old', 'model']}],
+                                           'vectors': {'server': 'model/server', 'model': 'model/m.gguf'}}))
+        self.project = rag.Project(self.dir / 'rag.json')
+
+    def seen(self):
+        """What the model got since the last time."""
+        file = self.dir / 'model/seen'
+        texts = [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
+        file.unlink(missing_ok=True)
+        return texts
+
+    def test_finds_by_meaning_and_embeds_only_what_changed(self):
+        rag.index(self.project)
+        self.assertEqual(self.found('reimbursement'), [])
+        self.with_vectors()
+        rag.index(self.project)
+        self.assertEqual(len(self.seen()), rag.Index(self.project).total)
+        hit = rag.Index(self.project).search('reimbursement')[0]
+        self.assertIn('Money goes back', hit['body'])
+        self.write('src/money.ts', 'export const x = 1;\n')
+        self.seen()
+        rag.index(self.project)
+        self.assertEqual([t.split('\n')[0] for t in self.seen()], ['src/money.ts'])
+        self.assertEqual(rag.Index(self.project).rank_files('reimbursement')[0], ('app', 'src/money.ts'))
+        with self.assertRaises(ProcessLookupError):  # The server ended
+            os.kill(int((self.dir / 'model/pid').read_text()), 0)
+
+    def test_secrets_are_not_embedded_and_removed_text_loses_its_vectors(self):
+        self.with_vectors()
+        self.write('src/env.ts', 'const zebra = 1;')
+        rag.index(self.project)
+        count = lambda: sqlite3.connect(self.project.database).execute('SELECT count(*) FROM vectors').fetchone()[0]
+        before = count()
+        self.seen()
+        self.write('src/env.ts', 'const zebra = "AKIA' + 'A' * 16 + '";')
+        rag.index(self.project)
+        self.assertEqual((count(), self.seen()), (before - 1, []))
+
+    def test_a_broken_model_leaves_the_keywords_with_one_warning(self):
+        rag.index(self.project)
+        task = 'claims of a lot'
+        plain = rag.pack(rag.Index(self.project), task, 3000)
+        for server in ('#!/bin/sh\nexit 1\n', FAKE.replace("[1.0, 0.0] if", "1 / 0 if")):
+            self.with_vectors()
+            rag.index(self.project)
+            self.write('src/money.ts', 'const money = 1;\n')
+            self.write('model/server', server)
+            for work in (lambda: rag.index(self.project), lambda: rag.pack(rag.Index(self.project), 'money', 3000)):
+                with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    work()
+                self.assertEqual(errors.getvalue().count('rag: '), 1, errors.getvalue())
+            (self.dir / 'src/money.ts').unlink()
+            with contextlib.redirect_stderr(io.StringIO()):
+                rag.index(self.project)
+                self.assertEqual(self.found(task)[0], 'src/lotClaims.ts')
+        self.write('model/server', '#!/bin/sh\nexit 1\n')
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rag.pack(rag.Index(self.project), task, 3000), plain)
 
     def test_odd_input_is_no_crash(self):
         rag.index(self.project)
