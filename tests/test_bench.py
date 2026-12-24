@@ -217,6 +217,123 @@ class BenchTest(unittest.TestCase):
         self.assertNotIn('budget cutoff:', wide_case_line)
         self.assertIn('missed: delta.ts', wide_case_line)
 
+    def test_measure_case_scores_test_and_doc_files_separately_from_code(self):
+        self.write('tests/alpha.test.ts', 'import { alphaClaim } from "../src/alpha";\ntest("alphaClaim works", () => expect(alphaClaim()).toBe(1));\n')
+        self.write('docs/alpha.md', '# Alpha Guide\n\nExplains alphaClaim behavior and usage.\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'add alpha test and doc')
+
+        self.write('src/alpha.ts', 'export function alphaClaim() {\n  return 42;\n}\n')
+        self.write('tests/alpha.test.ts', 'import { alphaClaim } from "../src/alpha";\ntest("alphaClaim works", () => expect(alphaClaim()).toBe(42));\n')
+        self.write('docs/alpha.md', '# Alpha Guide\n\nExplains alphaClaim behavior, return value 42, and usage.\n')
+        self.git('commit', '-qam', 'update alpha code, test, and doc')
+        mixed_commit = self.head()
+
+        self.write('src/beta.ts', 'export function betaClaim() {\n  return 20;\n}\n')
+        self.git('commit', '-qam', 'update beta code only')
+        code_only_commit = self.head()
+
+        mixed_case = {'commit': mixed_commit, 'task': 'alphaClaim guide'}
+        measured = bench.measure_case((str(self.repo), mixed_case, str(self.work), [{}], 8000))
+        self.assertEqual(measured['changed']['code'], ['src/alpha.ts'])
+        self.assertEqual(measured['changed']['test'], ['tests/alpha.test.ts'])
+        self.assertEqual(measured['changed']['doc'], ['docs/alpha.md'])
+        self.assertEqual(measured['results'][0][0], 1.0)
+        self.assertEqual(measured['test_results'], [[1.0, 1.0, 1.0]])
+        self.assertEqual(measured['doc_results'], [[1.0, 1.0, 1.0]])
+        self.assertIn('tests/alpha.test.ts', measured['nearby_tests'])
+        self.assertIn('docs/alpha.md', measured['packed_docs'])
+
+        # Legacy 4-tuple measure() keeps code-only changed list and 7 code metrics
+        _, changed, _, results = bench.measure((str(self.repo), mixed_case, str(self.work), [{}], 8000))
+        self.assertEqual(changed, ['src/alpha.ts'])
+        self.assertEqual(len(results[0]), 7)
+
+        code_only_work = self.root / 'work_code_only'
+        code_only_work.mkdir()
+        code_only_case = {'commit': code_only_commit, 'task': 'betaClaim'}
+        code_only = bench.measure_case((str(self.repo), code_only_case, str(code_only_work), [{}], 8000))
+        self.assertEqual(code_only['changed'], {'code': ['src/beta.ts'], 'test': [], 'doc': []})
+        self.assertIsNone(code_only['test_results'])
+        self.assertIsNone(code_only['doc_results'])
+
+    def test_cli_reports_test_and_doc_recall_averaged_only_over_touching_cases(self):
+        self.write('tests/alpha.test.ts', 'import { alphaClaim } from "../src/alpha";\ntest("alphaClaim", () => expect(alphaClaim()).toBe(1));\n')
+        self.write('docs/alpha.md', '# Alpha Guide\n\nExplains alphaClaim behavior.\n')
+        self.write('docs/beta_notes.md', '# Beta Notes\n\nExplains betaNotesDoc token.\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'add tests and docs')
+
+        self.write('src/alpha.ts', 'export function alphaClaim() {\n  return 42;\n}\n')
+        self.write('tests/alpha.test.ts', 'import { alphaClaim } from "../src/alpha";\ntest("alphaClaim", () => expect(alphaClaim()).toBe(42));\n')
+        self.write('docs/alpha.md', '# Alpha Guide\n\nExplains alphaClaim behavior 42.\n')
+        self.git('commit', '-qam', 'mixed code test doc')
+        mixed_commit = self.head()
+
+        self.write('src/beta.ts', 'export function betaClaim() {\n  return 20;\n}\n')
+        self.git('commit', '-qam', 'code only beta')
+        code_only_commit = self.head()
+
+        self.write('docs/beta_notes.md', '# Beta Notes\n\nExplains betaNotesDoc token updated.\n')
+        self.git('commit', '-qam', 'doc only beta notes')
+        doc_only_commit = self.head()
+
+        cases_file = self.root / 'cases.json'
+        cases_file.write_text(json.dumps([
+            {'name': 'mixed', 'commit': mixed_commit, 'task': 'alphaClaim guide'},
+            {'name': 'codeonly', 'commit': code_only_commit, 'task': 'betaClaim'},
+            {'name': 'doconly', 'commit': doc_only_commit, 'task': 'betaNotesDoc'},
+        ]))
+        bench_py = Path(__file__).parent.parent / 'bench.py'
+
+        proc = subprocess.run(
+            [sys.executable, str(bench_py), str(self.repo), str(cases_file), str(self.work)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        out = proc.stdout
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        tests_hdr = 'tests found in (1 cases): first 8 / 25 test files | pack of 8000: Tests nearby'
+        docs_hdr = 'docs found in (2 cases): first 10 / 25 of search | pack of 8000: Documents and notes'
+        self.assertIn(tests_hdr, lines)
+        self.assertIn(docs_hdr, lines)
+        self.assertEqual(lines[lines.index(tests_hdr) + 1], '100% /100% | 100%')
+        self.assertEqual(lines[lines.index(docs_hdr) + 1], '100% /100% | 100%')
+        self.assertIn('100% /100% /100% | 100% /100% | 100% /100%', lines)
+        self.assertIn('tests:  1 of  1 nearby ( 1 ranked)', out)
+        self.assertEqual(out.count('docs:   1 of  1 packed ( 1 searched)'), 2, out)
+
+        compare_work = self.root / 'work_compare'
+        compare_work.mkdir()
+        compare_proc = subprocess.run(
+            [sys.executable, str(bench_py), str(self.repo), str(cases_file), str(compare_work), 'all', '{}', '{"path": 1}'],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        bwe_lines = [line for line in compare_proc.stdout.splitlines() if line.startswith('    better, worse, equal:')]
+        self.assertEqual(len(bwe_lines), 3, compare_proc.stdout)
+
+    def test_cli_code_only_run_omits_test_and_doc_summaries_without_errors(self):
+        self.write('src/beta.ts', 'export function betaClaim() {\n  return 20;\n}\n')
+        self.git('commit', '-qam', 'code only beta')
+        c1 = self.head()
+
+        cases_file = self.root / 'cases.json'
+        cases_file.write_text(json.dumps([{'name': 'c1', 'commit': c1, 'task': 'betaClaim'}]))
+        bench_py = Path(__file__).parent.parent / 'bench.py'
+
+        proc = subprocess.run(
+            [sys.executable, str(bench_py), str(self.repo), str(cases_file), str(self.work)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotIn('tests found in', proc.stdout)
+        self.assertNotIn('docs found in', proc.stdout)
+        self.assertIn('pack of 8000: file list / code', proc.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()
