@@ -47,7 +47,9 @@ items() { tr -d '\r ' < "$RUN/queue.txt" | grep -E '^([0-9]+|TESTS[A-Za-z0-9-]*)
 next() { items | grep -vxFf "$RUN/done.txt" | head -1; }
 say() { echo "[$(date +%H:%M)] $*"; }
 ITEM=
-name() { case $1 in TESTS*) echo "$1" ;; *) echo "#$1" ;; esac; }
+is_test_group() { case $1 in TESTS*) return 0 ;; *) return 1 ;; esac; }
+name() { is_test_group "$1" && echo "$1" || echo "#$1"; }
+branch_for() { is_test_group "$1" && echo "test/group-${1#TESTS-}" || echo "$BRANCHES$1"; }
 journal() { echo "- $(date '+%d %b %Y %H:%M') | $(name "$ITEM") | $*" >> "$RUN/JOURNAL.md"; }
 stop_with() { [ -n "$ITEM" ] && journal "**not finished**: $(echo "$*" | sed "s/^$ITEM:* *//")"; ITEM=; say "STOPPED: $*"; exit 1; }
 add_result() { sed 1d "$RESULT" | sed '/^[[:space:]]*$/d; s/^[-* ]*/  - /' >> "$RUN/JOURNAL.md"; }
@@ -56,7 +58,13 @@ add_result() { sed 1d "$RESULT" | sed '/^[[:space:]]*$/d; s/^[-* ]*/  - /' >> "$
 case "${1:-help}" in
   status)
     echo "Done: $(grep -c . "$RUN/done.txt") of $(items | grep -c .)"
-    items | while read -r i; do grep -qxF "$i" "$RUN/done.txt" && echo "  done        $i" || { [ -f "$RUN/start-of-$i" ] && echo "  unfinished  $i" || echo "  -           $i"; }; done
+    items | while read -r i; do
+      if [ -f "$RUN/gate-$i" ] && [ -e "$RUN/must-test" ]; then echo "  failed      $i"
+      elif grep -qxF "$i" "$RUN/done.txt"; then echo "  done        $i"
+      elif [ -f "$RUN/start-of-$i" ]; then echo "  unfinished  $i"
+      else echo "  -           $i"; fi
+    done
+    [ -e "$RUN/must-test" ] && echo "Tests failed on GitHub, next run repairs it first"
     [ -s "$RUN/untested.txt" ] && echo "Built, tests wait for the next ones: $(tr '\n' ' ' < "$RUN/untested.txt")"
     [ -s "$RUN/testing" ] && echo "Tests run on GitHub: up to $(cut -d' ' -f1 "$RUN/testing")"
     echo "Last in the journal:"; grep '^- ' "$RUN/JOURNAL.md" | tail -3
@@ -101,13 +109,14 @@ for l in reversed(open(sys.argv[1]).read().splitlines()):
 # The context pack for a session. RAG=off builds without it, to compare
 RAG=${RAG:-$(dirname "$KIT")/rag.py}
 make_pack() {
+  local changed_from=${1:-}
   PACK=$RUN/packs/$(basename "$RESULT" .txt).md
   mkdir -p "$RUN/packs"; rm -f "$PACK"
   [ -x "$RAG" ] || return 1
   local changed=()
-  [ "$skill" = bug-hunt ] && changed=(--changed "app:$START")
+  [ -n "$changed_from" ] && changed=(--changed "app:$changed_from")
   # When it fails, the ticket is built without it
-  ( case $ITEM in TESTS*) git -C "$BUILD" log -30 --format=%B ;; *) cd "$BUILD" && gh issue view "$ITEM" --json title,body --jq '.title + "\n" + .body' ;; esac > "$PACK.task" &&
+  ( if is_test_group "$ITEM"; then git -C "$BUILD" log -30 --format=%B; else cd "$BUILD" && gh issue view "$ITEM" --json title,body --jq '.title + "\n" + .body'; fi > "$PACK.task" &&
     RAG_CONFIG=$RAG_SETTINGS "$RAG" index >> "$LOG.rag" &&
     RAG_CONFIG=$RAG_SETTINGS "$RAG" pack "$PACK.task" --budget "$PACK_TOKENS" ${changed[@]+"${changed[@]}"} > "$PACK" ) 2>> "$LOG.rag" || rm -f "$PACK"
   rm -f "$PACK.task"
@@ -128,21 +137,24 @@ for line in open(sys.argv[1], errors='replace'):
 PY
 }
 
-# One new Claude. $1 instructions, $2 result file, $3 what it does, $4 the skill it must load
+# One new Claude. $1 instructions, $2 result file, $3 what it does, $4 skill, [$5 changed_from], [$6 required words]
 session() {
-  local template=$1 RESULT=$2 what=$3 skill=$4 prompt code extra=
+  local template=$1 RESULT=$2 what=$3 skill=$4 changed_from=${5:-} required_words=${6:-} prompt code extra=
   LOG=$RUN/logs/$(basename "$RESULT" .txt)-$(date +%m%d-%H%M%S).log
   [ -f "$RESULT" ] && mv "$RESULT" "$RESULT.before"
   if [ -n "$AGAIN" ]; then
     extra="An earlier session worked on this and did not finish. Read the lines about $(name "$ITEM") in $RUN/JOURNAL.md, then look at \`git log\`, \`git status\` and $RESULT.before if it exists, and continue from there."
     [ -s "$RUN/gate-$ITEM" ] && extra="$extra The checks after your work refused it. Fix the causes in the code, not the checks, then run only the tests that failed. What failed: $(cat "$RUN/gate-$ITEM")"
+  elif [ -e "$RUN/must-test" ] && [ "$what" != build ]; then
+    local pending; pending=$(ls -1t "$RUN"/gate-* 2>/dev/null | head -1)
+    [ -s "$pending" ] && extra="An earlier test run failed. Fix the causes in the code, not the checks. What failed: $(cat "$pending")"
   fi
   prompt=$(sed -e "s|@NAME@|$(name "$ITEM")|g" -e "s|@ITEM@|$ITEM|g" -e "s|@BUILD@|$BUILD|g" -e "s|@BRANCH@|$BRANCH|g" -e "s|@NOTES@|$NOTES|g" -e "s|@RUN@|$RUN|g" -e "s|@RESULT@|$RESULT|g" -e "s|@GROUP@|$GROUP|g" -e "s|@START@|$START|g" "$([ -f "$RUN/$template" ] && echo "$RUN/$template" || echo "$KIT/prompts/$template")")
   [ -s "$RUN/rules.md" ] && prompt="$prompt
 
 Rules of this project. They come before the instructions above:
 $(cat "$RUN/rules.md")"
-  make_pack && extra="$extra
+  make_pack "$changed_from" && extra="$extra
 Start with $PACK: files, notes and code that probably matter for this ticket. It finds only about half of the files, and the real file counts, not the pack: open it before you change it.
 To find where something is done, ask in a short sentence before you use grep: \`RAG_CONFIG=$RAG_SETTINGS $RAG search --kind code \"who may cancel an order\"\` (or --kind test, doc). It knows the work up to the start of this session. Use grep for an exact name that you already know."
   journal "$what $([ -n "$AGAIN" ] && echo continued || echo started) in a new Claude"
@@ -160,11 +172,10 @@ To find where something is done, ask in a short sentence before you use grep: \`
   sed 's/^/    /' "$RESULT"
   case $STATE in DONE|"DONE no code") ;; *) journal "**blocked**, because:"; add_result; stop_with "$ITEM is blocked. Read $RESULT" ;; esac
   grep -qE "\"name\":\"Skill\",\"input\":\{[^}]*\"$skill\"|\"file_path\":\"[^\"]*skills/$skill/SKILL.md\"" "$LOG" || stop_with "$ITEM: the skill $skill was not loaded, so this $what does not count"
-  if [ "$skill" = bug-hunt ]; then
-    for attack in Stranger Twice Halfway Edges Clock Untrue Before; do
-      grep -qi "$attack" "$RESULT" || stop_with "$ITEM: the bug hunt does not report the attack \"$attack\""
-    done
-  fi
+  local word
+  for word in $required_words; do
+    grep -qi "$word" "$RESULT" || stop_with "$ITEM: the $what does not report \"$word\""
+  done
   [ "$(git -C "$BUILD" branch --show-current)" = "$BRANCH" ] || stop_with "$ITEM: the build folder is on another branch"
   [ -z "$(git -C "$BUILD" status --porcelain)" ] || stop_with "$ITEM: not everything was committed"
   local pids=() n=0 check failed=
@@ -180,16 +191,16 @@ To find where something is done, ask in a short sentence before you use grep: \`
 refused() { sed 's/^/    /' "$RUN/gate-$ITEM"; journal "$1 **refused**. Log: $2"; sed 's/^/  - /' "$RUN/gate-$ITEM" >> "$RUN/JOURNAL.md"; }
 
 gate() {
-  local log=$RUN/logs/$ITEM-gate-$(date +%m%d-%H%M%S).log code
+  local log=$RUN/logs/$ITEM-gate-$(date +%m%d-%H%M%S).log
   if ! "$KIT/gate.sh" "$BUILD" "$START" "$log" "$(cat "$RUN/lint-of-$ITEM" 2>/dev/null)" "$LINT_COUNT" "${CODE_PATHS[@]}" > "$RUN/gate-$ITEM"; then refused "code check" "$log"; return 1; fi
-  running "$log" || return 1
+  settle_tests "$log" || return 1
   if ! must_test; then
     grep -qxF "$ITEM" "$RUN/untested.txt" || echo "$ITEM" >> "$RUN/untested.txt"
     rm -f "$RUN/gate-$ITEM"; journal "code check passed. Safe change: its tests run on GitHub together with the next ones"; return 0
   fi
   if [ -e "$RUN/must-test" ] || [ "$LEFT" -eq 1 ] || [ "$(items | tail -1)" = "$ITEM" ]; then # A repair, or nothing to do meanwhile
     say "$ITEM: every test on GitHub, for$(sed 's/^/ /' "$RUN/untested.txt" | tr -d '\n') $ITEM"
-    start_tests "$log"; running "$log"; return
+    start_tests "$log"; settle_tests "$log"; return
   fi
   say "$ITEM: every test on GitHub. The next ticket starts meanwhile"
   start_tests "$log"; rm -f "$RUN/gate-$ITEM"
@@ -205,15 +216,15 @@ start_tests() {
 }
 no_answer() { local why; why=$(head -1 "$RUN/gate-$ITEM"); rm -f "$RUN/gate-$ITEM"; stop_with "$ITEM: $why"; }
 
-# Waits for them. When they failed, the ticket of now repairs it, because it stands on that work
-running() {
+# Waits for in-flight GitHub tests and settles pass/failure state
+settle_tests() {
   [ -s "$RUN/testing" ] || return 0
   local tested sha code; read -r tested sha < "$RUN/testing"
   "$KIT/github.sh" "$BUILD" "$tested" "$1" "$sha" > "$RUN/gate-$ITEM"; code=$?
   [ $code -eq 2 ] && no_answer
   rm -f "$RUN/testing"
   if [ $code -eq 0 ]; then
-    rm -f "$RUN/gate-$ITEM" "$RUN/must-test"
+    rm -f "$RUN"/gate-* "$RUN/must-test"
     journal "every test passed on GitHub, up to $(name "$tested")"; return 0
   fi
   touch "$RUN/must-test"
@@ -226,19 +237,46 @@ running() {
 # Claude may call a change risky, but cannot call one safe that touches these files
 must_test() {
   [ -e "$RUN/must-test" ] && return 0 # Something failed and is not proven to be repaired
-  case $ITEM in TESTS*) return 0 ;; esac
+  is_test_group "$ITEM" && return 0
   [ "$LEFT" -eq 1 ] || [ "$(items | tail -1)" = "$ITEM" ] && return 0 # Nothing comes after it that could be tested with it
   grep -qiE '^[-* ]*risk: *low' "$RUN/results/$ITEM-hunt.txt" || return 0
-  git -C "$BUILD" diff --name-only "$START"..HEAD | grep -qE "${RISKY:-.}" && return 0 # Without a list, everything is risky
+  local risky=${RISKY:-.}
+  risky=${risky//\\|/|}
+  git -C "$BUILD" diff --name-only "$START"..HEAD | grep -qE "$risky" && return 0 # Without a list, everything is risky
   [ $(($(grep -c . "$RUN/untested.txt") + 1)) -ge "$BUNDLE" ]
+}
+
+review_and_gate() {
+  if is_test_group "$ITEM"; then
+    session tests.md "$RUN/results/$ITEM.txt" tests solid-code
+    gate || { AGAIN=yes; session tests.md "$RUN/results/$ITEM.txt" tests solid-code; gate || stop_with "$ITEM: refused twice"; }
+  else
+    local attacks="Stranger Twice Halfway Edges Clock Untrue Before"
+    session hunt.md "$RUN/results/$ITEM-hunt.txt" "bug hunt" bug-hunt "$START" "$attacks"
+    # When the gate refuses, Claude gets one more try with the reasons
+    gate || { AGAIN=yes; session hunt.md "$RUN/results/$ITEM-hunt.txt" "bug hunt" bug-hunt "$START" "$attacks"; gate || stop_with "$ITEM: refused twice"; }
+  fi
 }
 
 while [ "$LEFT" -gt 0 ]; do
   ITEM=$(next)
+  if [ -z "$ITEM" ] && [ -e "$RUN/must-test" ]; then
+    ITEM=$(ls -1t "$RUN"/gate-* 2>/dev/null | head -1 | sed 's|.*/gate-||')
+    [ -n "$ITEM" ] || ITEM=$(tail -1 "$RUN/done.txt" 2>/dev/null)
+    [ -n "$ITEM" ] || stop_with "tests failed, but no ticket is left to repair"
+    BRANCH=$(git -C "$BUILD" branch --show-current)
+    GROUP=$(items | awk -v me="$ITEM" '$0==me{print g; exit} /^TESTS/{g=""; next} {g=g " #" $0}')
+    START=$(cat "$RUN/start-of-$ITEM")
+    AGAIN=yes
+    review_and_gate
+    LEFT=$((LEFT - 1))
+    ITEM=
+    continue
+  fi
   [ -n "$ITEM" ] || { say "All tickets in the list are done."; break; }
   [ -e "$RUN/stop" ] && { rm -f "$RUN/stop"; say "Stopped as you asked. Next: $ITEM"; ITEM=; break; }
 
-  case $ITEM in TESTS*) BRANCH=test/group-${ITEM#TESTS-} ;; *) BRANCH=$BRANCHES$ITEM ;; esac
+  BRANCH=$(branch_for "$ITEM")
   # The tickets since the TESTS line before this one
   GROUP=$(items | awk -v me="$ITEM" '$0==me{print g; exit} /^TESTS/{g=""; next} {g=g " #" $0}')
 
@@ -255,21 +293,17 @@ while [ "$LEFT" -gt 0 ]; do
   fi
   START=$(cat "$RUN/start-of-$ITEM")
 
-  case $ITEM in
-    TESTS*) session tests.md "$RUN/results/$ITEM.txt" tests solid-code; gate || { AGAIN=yes; session tests.md "$RUN/results/$ITEM.txt" tests solid-code; gate || stop_with "$ITEM: refused twice"; } ;;
-    *)
-      if [ ! -f "$RUN/built-$ITEM" ]; then
-        session ticket.md "$RUN/results/$ITEM.txt" build solid-code
-        if [ "$STATE" = DONE ] && [ "$(git -C "$BUILD" rev-parse HEAD)" = "$START" ]; then stop_with "$ITEM: it says done, but nothing was committed"; fi
-        echo "$STATE" > "$RUN/built-$ITEM"
-      fi
-      # Nothing to hunt in when a ticket changed no code
-      if [ "$(git -C "$BUILD" rev-parse HEAD)" != "$START" ]; then
-        session hunt.md "$RUN/results/$ITEM-hunt.txt" "bug hunt" bug-hunt
-        # When the gate refuses, Claude gets one more try with the reasons
-        gate || { AGAIN=yes; session hunt.md "$RUN/results/$ITEM-hunt.txt" "bug hunt" bug-hunt; gate || stop_with "$ITEM: refused twice"; }
-      fi ;;
-  esac
+  if is_test_group "$ITEM"; then
+    review_and_gate
+  else
+    if [ ! -f "$RUN/built-$ITEM" ]; then
+      session ticket.md "$RUN/results/$ITEM.txt" build solid-code
+      if [ "$STATE" = DONE ] && [ "$(git -C "$BUILD" rev-parse HEAD)" = "$START" ]; then stop_with "$ITEM: it says done, but nothing was committed"; fi
+      echo "$STATE" > "$RUN/built-$ITEM"
+    fi
+    # Nothing to hunt in when a ticket changed no code
+    [ "$(git -C "$BUILD" rev-parse HEAD)" = "$START" ] || review_and_gate
+  fi
 
   echo "$ITEM" >> "$RUN/done.txt"
   journal "**done** on \`$BRANCH\`, $(git -C "$BUILD" rev-list --count "$START"..HEAD) commits, last $(git -C "$BUILD" rev-parse --short HEAD)"
@@ -283,10 +317,10 @@ LOG=$RUN/logs/rest-$(date +%m%d-%H%M%S).log
 if [ -s "$RUN/testing" ]; then
   read -r ITEM _ < "$RUN/testing"
   say "Waiting for the tests on GitHub, up to $ITEM"
-  running "$LOG" || stop_with "$ITEM: its tests failed. The next run repairs it. Log: $LOG"
+  settle_tests "$LOG" || stop_with "$ITEM: its tests failed. The next run repairs it. Log: $LOG"
 fi
 if [ -s "$RUN/untested.txt" ]; then
   ITEM=$(tail -1 "$RUN/untested.txt")
   say "Every test on GitHub, for $(tr '\n' ' ' < "$RUN/untested.txt")"
-  start_tests "$LOG"; running "$LOG" || stop_with "$ITEM: its tests failed. The next run repairs it. Log: $LOG"
+  start_tests "$LOG"; settle_tests "$LOG" || stop_with "$ITEM: its tests failed. The next run repairs it. Log: $LOG"
 fi

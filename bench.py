@@ -45,41 +45,46 @@ def prepare(job):
 def embed(projects, cases, work):
     """Makes the vectors that are missing, for the pieces and for the tasks."""
     db, missing = sqlite3.connect(shared(work)), {}
-    db.executescript('CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, vector BLOB); CREATE TABLE IF NOT EXISTS tasks (task TEXT PRIMARY KEY, vector BLOB)')
-    known = {key for key, in db.execute('SELECT key FROM vectors')}
-    for project in projects:
-        project.vectors = VECTORS
-        missing.update((k, t) for k, t in rag.vector_texts(rag.connect(project), VECTORS).values() if k not in known)
-    begin = time.monotonic()
-    if missing:
-        rag.add_vectors(db, projects[0], missing, 7200)
-        print(f'{len(missing)} new vectors in {time.monotonic() - begin:.0f} seconds')
-    with rag.Model(projects[0], 600) as model, db:
-        for case in cases:
-            text = VECTORS.get('query', '') + case['task']
-            if not db.execute('SELECT 1 FROM tasks WHERE task = ?', (text,)).fetchone():
-                db.execute('INSERT INTO tasks VALUES (?, ?)', (text, model.embed([text[:rag.MAX_TEXT]])[0].tobytes()))
+    try:
+        rag.ensure_vectors_table(db)
+        db.execute('CREATE TABLE IF NOT EXISTS tasks (task TEXT PRIMARY KEY, vector BLOB)')
+        known = {key for key, in db.execute('SELECT key FROM vectors')}
+        for project in projects:
+            project.vectors = VECTORS
+            with rag.Index(project) as idx:
+                missing.update((k, t) for k, t in rag.vector_texts(idx.db, VECTORS).values() if k not in known)
+        begin = time.monotonic()
+        if missing:
+            rag.add_vectors(db, projects[0], missing, 7200)
+            print(f'{len(missing)} new vectors in {time.monotonic() - begin:.0f} seconds')
+        known_tasks = {t for t, in db.execute('SELECT task FROM tasks')}
+        with rag.Model(projects[0], 600) as model, db:
+            for case in cases:
+                text = rag.query_text(VECTORS, case['task'])
+                if text not in known_tasks:
+                    db.execute('INSERT INTO tasks VALUES (?, ?)', (text, model.embed([text])[0].tobytes()))
+                    known_tasks.add(text)
+    finally:
+        db.close()
 
 
 def measure(job):
     repo, case, work, settings = job
     project, folder = prepare(job), Path(work) / case['commit']
     project.vectors = VECTORS
-    index = rag.Index(project)
-    if VECTORS:
-        index.db.execute('ATTACH ? AS shared', (str(shared(work)),))
-        index.db.execute('DROP TABLE IF EXISTS main.vectors')  # So that the name means the shared one
-        index.asked[case['task']] = array('f', index.db.execute('SELECT vector FROM tasks WHERE task = ?', (VECTORS.get('query', '') + case['task'],)).fetchone()[0])
-    changed = git(repo, 'diff', '--name-only', '--diff-filter=M', case['commit'] + '^', case['commit']).decode().split()
-    changed = [p for p in changed if rag.kind_of(p) == 'code' and (folder / 'code' / p).is_file()]
-    results = []
-    for values in settings:
-        rag.W.update({**DEFAULTS, **values})
-        ranked = [p for _, p in index.rank_files(case['task'])]
-        pieces = [h['path'] for h in index.search(case['task'], ['code'], limit=25, per_file=1)]
-        shown = rag.pack(index, case['task'], 12000)[0].partition('## Code\n')[2]
-        packed = [p for p in changed if f'/{p}:' in shown]
-        results.append([len([p for p in changed if p in found]) / max(len(changed), 1) for found in (ranked[:10], ranked[:25], ranked[:40], pieces[:10], pieces, packed)])
+    with rag.Index(project) as index:
+        if VECTORS:
+            index.use_shared_vectors(shared(work), case['task'])
+        changed = git(repo, 'diff', '--name-only', '--diff-filter=M', case['commit'] + '^', case['commit']).decode().split()
+        changed = [p for p in changed if rag.kind_of(p) == 'code' and (folder / 'code' / p).is_file()]
+        results = []
+        for values in settings:
+            rag.W.update({**DEFAULTS, **values})
+            ranked = [p for _, p in index.rank_files(case['task'])]
+            pieces = [h['path'] for h in index.search(case['task'], ['code'], limit=25, per_file=1)]
+            shown = rag.pack(index, case['task'], 12000)[0].partition('## Code\n')[2]
+            packed = [p for p in changed if f'/{p}:' in shown]
+            results.append([len([p for p in changed if p in found]) / max(len(changed), 1) for found in (ranked[:10], ranked[:25], ranked[:40], pieces[:10], pieces, packed)])
     return case, changed, ranked, results
 
 

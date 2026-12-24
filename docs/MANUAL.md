@@ -29,7 +29,7 @@ It is not for tickets that still need a decision, a design talk or a login that 
 
 So "done" in the list can mean "built, tests still running". `pipeline.sh status` shows it, and a run never ends before the last tests have answered.
 
-Every ticket gets its own branch `feat/ticket-<number>`, on top of the one before. Nothing is merged, and only `test-run/...` branches are pushed. You decide what goes into your main branch.
+Every ticket gets its own branch `feat/ticket-<number>` (`test/group-<suffix>` for `TESTS-*` items), on top of the one before. If `BASE` moves ahead, new branches merge `BASE` so updated skills and workflows stay available; nothing is merged back into `BASE`, and only `test-run/...` branches are pushed. You decide what goes into your main branch.
 
 ## What you need
 
@@ -61,10 +61,12 @@ This makes the folder `.pipeline` (private, git ignores it) and puts the two ski
 | `INSTALL` | Installs the packages | `npm ci` |
 | `CHECKS` | Fast checks after each session | `('npx tsc --noEmit')` |
 | `CODE_PATHS` | Where the code is | `(src)` |
-| `RISKY` | Files where a mistake hurts a client | `'payment\|auth\|^src/models/'` |
+| `RISKY` | Files where a mistake hurts a client (extended regex) | `'payment\|auth\|^src/models/'` |
 | `WORKFLOW` | Name of the test workflow on GitHub | `Tests` |
 
 Write into `.pipeline/rules.md` what Claude must know: how to start test services, what it must never touch. In `.claude/skills/solid-code/SKILL.md`, fill in the table "Owners" when you can.
+
+Optional overrides in `.pipeline/config.sh` or environment variables: `BRANCHES` (branch prefix, default `feat/ticket-`), `NOTES` (folder for `TICKETS.md`, default `.pipeline`), `RAG_SETTINGS` (default `.pipeline/rag.json`), `PACK_TOKENS` (default `8000`), `PIPELINE_DIR` (settings folder, default `.pipeline`), `RAG` (path to `rag.py`, or `off`), and `CLAUDE_BIN` (Claude CLI binary). To customize session prompts for one project, place `ticket.md`, `hunt.md`, or `tests.md` in `.pipeline/`.
 
 **Step 3. Let GitHub run the tests.** Copy `KIT/pipeline/tests-workflow.example.yml` to `.github/workflows/tests.yml` and change the commands to yours. If you already have a workflow, add the `push` part for `test-run/**` and the step that uploads the report. Then commit the workflow and the skills on your `BASE` branch.
 
@@ -100,7 +102,7 @@ Read the result before you let it build more.
 
 Tickets are built one after another and not at the same time, because each one stands on the work of the one before.
 
-Five at a time is a good size: read the results, improve the rules, then start the next five.
+Five at a time is a good size: read the results, improve the rules, then start the next five. On macOS, `pipeline.sh run` uses `caffeinate` so the Mac stays awake until the run finishes.
 
 **Where to look**
 

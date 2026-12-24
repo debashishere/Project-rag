@@ -45,12 +45,14 @@ class RagTest(unittest.TestCase):
         subprocess.run(['git', '-C', self.dir, '-c', 'user.name=t', '-c', 'user.email=t@t.test', *args], check=True, capture_output=True)
 
     def found(self, text, **more):
-        return [h['path'] for h in rag.Index(self.project).search(text, **more)]
+        with rag.Index(self.project) as idx:
+            return [h['path'] for h in idx.search(text, **more)]
 
     def test_finds_a_name_by_its_words_and_a_section_with_its_lines(self):
         rag.index(self.project)
         self.assertEqual(self.found('claims of a lot')[0], 'src/lotClaims.ts')
-        hit = rag.Index(self.project).search('money refund')[0]
+        with rag.Index(self.project) as idx:
+            hit = idx.search('money refund')[0]
         self.assertIn('Money goes back', '\n'.join((self.dir / hit['path']).read_text().splitlines()[hit['first'] - 1:hit['last']]))
 
     def test_follows_changed_and_deleted_files(self):
@@ -107,9 +109,10 @@ class RagTest(unittest.TestCase):
             self.write(f'src/{name}.ts', 'export const x = 2;\n')
             self.git('commit', '-qam', message)
         rag.index(self.project)
-        ranked = [p for _, p in rag.Index(self.project).rank_files('invoice rounding')]
-        self.assertLess(ranked.index('src/beta.ts'), ranked.index('src/alpha.ts'))
-        ranked = [p for _, p in rag.Index(self.project).rank_files('weather icons')]
+        with rag.Index(self.project) as idx:
+            ranked = [p for _, p in idx.rank_files('invoice rounding')]
+            self.assertLess(ranked.index('src/beta.ts'), ranked.index('src/alpha.ts'))
+            ranked = [p for _, p in idx.rank_files('weather icons')]
         self.assertLess(ranked.index('src/alpha.ts'), ranked.index('src/beta.ts'))
 
     def with_vectors(self, server=FAKE):
@@ -132,14 +135,16 @@ class RagTest(unittest.TestCase):
         self.assertEqual(self.found('reimbursement'), [])
         self.with_vectors()
         rag.index(self.project)
-        self.assertEqual(len(self.seen()), rag.Index(self.project).total)
-        hit = rag.Index(self.project).search('reimbursement')[0]
+        with rag.Index(self.project) as idx:
+            self.assertEqual(len(self.seen()), idx.total)
+            hit = idx.search('reimbursement')[0]
         self.assertIn('Money goes back', hit['body'])
         self.write('src/money.ts', 'export const x = 1;\n')
         self.seen()
         rag.index(self.project)
         self.assertEqual([t.split('\n')[0] for t in self.seen()], ['src/money.ts'])
-        self.assertEqual(rag.Index(self.project).rank_files('reimbursement')[0], ('app', 'src/money.ts'))
+        with rag.Index(self.project) as idx:
+            self.assertEqual(idx.rank_files('reimbursement')[0], ('app', 'src/money.ts'))
         with self.assertRaises(ProcessLookupError):  # The server ended
             os.kill(int((self.dir / 'model/pid').read_text()), 0)
 
@@ -151,14 +156,53 @@ class RagTest(unittest.TestCase):
             settings['vectors']['pack'] = pack
             self.write('rag.json', json.dumps(settings))
             self.seen()
+            with rag.Index(rag.Project(self.dir / 'rag.json')) as idx:
+                rag.pack(idx, 'money', 3000)
+            self.assertEqual(bool(self.seen()), asked)
             subprocess.run([sys.executable, Path(rag.__file__), '--config', self.dir / 'rag.json', 'pack', '-'], input='money', text=True, check=True, capture_output=True)
             self.assertEqual(bool(self.seen()), asked)
+
+    def test_search_fetches_hits_in_one_query_and_surfaces_db_errors(self):
+        for n in range(5):
+            self.write(f'src/extra{n}.ts', f'export function claimItem{n}() {{ return "claim"; }}\n')
+        rag.index(self.project)
+        with rag.Index(self.project) as idx:
+            queries = []
+            idx.db.set_trace_callback(queries.append)
+            hits = idx.search('claim', limit=5)
+            idx.db.set_trace_callback(None)
+        self.assertGreaterEqual(len(hits), 3)
+        per_hit = [q for q in queries if 'FROM pieces p JOIN files f' in q]
+        self.assertEqual(len(per_hit), 1, per_hit)
+
+        self.with_vectors()
+        rag.index(self.project)
+        with contextlib.closing(sqlite3.connect(self.project.database)) as conn:
+            with conn:
+                conn.execute('DROP TABLE vectors')
+                conn.execute('CREATE TABLE vectors (broken INTEGER)')  # Not missing-table error
+        with rag.Index(self.project) as idx:
+            with self.assertRaises(sqlite3.OperationalError):
+                idx.near('money')
+
+    def test_index_and_search_close_database_connections(self):
+        import gc, warnings
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always', ResourceWarning)
+            rag.index(self.project)
+            with rag.Index(self.project) as idx:
+                idx.search('claim')
+            gc.collect()
+        unclosed = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(unclosed, [], [str(w.message) for w in unclosed])
 
     def test_secrets_are_not_embedded_and_removed_text_loses_its_vectors(self):
         self.with_vectors()
         self.write('src/env.ts', 'const zebra = 1;')
         rag.index(self.project)
-        count = lambda: sqlite3.connect(self.project.database).execute('SELECT count(*) FROM vectors').fetchone()[0]
+        def count():
+            with contextlib.closing(sqlite3.connect(self.project.database)) as conn:
+                return conn.execute('SELECT count(*) FROM vectors').fetchone()[0]
         before = count()
         self.seen()
         self.write('src/env.ts', 'const zebra = "AKIA' + 'A' * 16 + '";')
@@ -168,13 +212,18 @@ class RagTest(unittest.TestCase):
     def test_a_broken_model_leaves_the_keywords_with_one_warning(self):
         rag.index(self.project)
         task = 'claims of a lot'
-        plain = rag.pack(rag.Index(self.project), task, 3000)
+        with rag.Index(self.project) as idx:
+            plain = rag.pack(idx, task, 3000)
         for server in ('#!/bin/sh\nexit 1\n', FAKE.replace("[1.0, 0.0] if", "1 / 0 if")):
             self.with_vectors()
             rag.index(self.project)
             self.write('src/money.ts', 'const money = 1;\n')
             self.write('model/server', server)
-            for work in (lambda: rag.index(self.project), lambda: rag.pack(rag.Index(self.project), 'money', 3000)):
+            def pack_money():
+                self.project.vectors['pack'] = True
+                with rag.Index(self.project) as idx:
+                    return rag.pack(idx, 'money', 3000)
+            for work in (lambda: rag.index(self.project), pack_money):
                 with contextlib.redirect_stderr(io.StringIO()) as errors:
                     work()
                 self.assertEqual(errors.getvalue().count('rag: '), 1, errors.getvalue())
@@ -184,13 +233,30 @@ class RagTest(unittest.TestCase):
                 self.assertEqual(self.found(task)[0], 'src/lotClaims.ts')
         self.write('model/server', '#!/bin/sh\nexit 1\n')
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(rag.pack(rag.Index(self.project), task, 3000), plain)
+            with rag.Index(self.project) as idx:
+                self.assertEqual(rag.pack(idx, task, 3000), plain)
 
     def test_odd_input_is_no_crash(self):
         rag.index(self.project)
-        for text in ('', '"', 'AND OR NOT *', "it's (a) \"test\" -- ;", '日本語'):
-            self.found(text)
-            rag.pack(rag.Index(self.project), text, 500)
+        with rag.Index(self.project) as idx:
+            for text in ('', '"', 'AND OR NOT *', "it's (a) \"test\" -- ;", '日本語'):
+                self.found(text)
+                rag.pack(idx, text, 500)
+
+    def test_shared_vectors_and_split_vector_helpers(self):
+        self.with_vectors()
+        rag.index(self.project)
+        shared_path = self.dir / 'shared.sqlite'
+        with contextlib.closing(sqlite3.connect(self.project.database)) as src, contextlib.closing(sqlite3.connect(shared_path)) as dst:
+            src.backup(dst)
+            with dst:
+                dst.execute('CREATE TABLE tasks (task TEXT PRIMARY KEY, vector BLOB)')
+                from array import array
+                dst.execute('INSERT INTO tasks VALUES (?, ?)', ('money', array('f', [1.0, 0.0]).tobytes()))
+        with rag.Index(self.project) as idx:
+            idx.use_shared_vectors(shared_path, 'money')
+            self.assertEqual(list(idx.asked['money']), [1.0, 0.0])
+            self.assertTrue(idx.near('money'))
 
 
 if __name__ == '__main__':

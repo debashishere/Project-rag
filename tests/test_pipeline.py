@@ -52,8 +52,8 @@ class PipelineTest(unittest.TestCase):
         self.sh('git add -A && git commit -qm first')
         self.settings()
 
-    def settings(self, checks="('true')", lint=''):
-        (self.main / '.pipeline/config.sh').write_text(f"BASE=main\nCHECKS={checks}\nLINT_COUNT='{lint}'\nCODE_PATHS=(src)\nRISKY='payment'\n")
+    def settings(self, checks="('true')", lint='', risky='payment'):
+        (self.main / '.pipeline/config.sh').write_text(f"BASE=main\nCHECKS={checks}\nLINT_COUNT='{lint}'\nCODE_PATHS=(src)\nRISKY='{risky}'\n")
 
     def sh(self, command, folder=None):
         return subprocess.run(['bash', '-c', command], cwd=folder or self.main, env=self.env, check=True, capture_output=True, text=True).stdout
@@ -99,6 +99,18 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('its tests failed', self.out)
         self.assertEqual(self.run_pipeline('run', GH_FAILS='1'), 0, self.out)
         self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'test run', 'build 3', 'hunt 3', 'test run'])
+        self.assertIn('button is gone', '\n'.join(self.lines('prompt-hunt-3')))
+
+    def test_an_end_of_run_test_failure_with_no_more_tickets_is_repaired_on_next_run(self):
+        self.queue('1', '2')
+        self.assertEqual(self.run_pipeline('run', FAKE='1:build:risky 2:build:nocode', GH_FAILS='1'), 1)
+        self.assertIn('its tests failed', self.out)
+        self.assertEqual(self.run_pipeline('status'), 0, self.out)
+        self.assertIn('failed', self.out.lower())
+        self.assertEqual(self.run_pipeline('run', GH_FAILS='1'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'test run', 'hunt 1', 'test run'])
+        self.assertIn('button is gone', '\n'.join(self.lines('prompt-hunt-1')))
+        self.assertEqual(self.done(), ['1', '2'])
 
     def test_waiting_tickets_are_tested_when_the_last_one_has_no_code(self):
         self.queue('1', '2')
@@ -148,6 +160,12 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.run_pipeline('run', FAKE='1:hunt:crash'), 1)
         self.assertEqual(self.run_pipeline('run'), 0, self.out)
         self.assertEqual(self.lines('calls')[:4], ['build 1', 'hunt 1', 'hunt 1', 'build 2'])
+
+    def test_risky_pattern_accepts_manual_alternation_syntax(self):
+        self.settings(risky=r'payment\|auth')
+        self.queue('1', '2')
+        self.assertEqual(self.run_pipeline('run', FAKE='1:build:risky'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'hunt 2', 'test run', 'test run'])
 
 
 if __name__ == '__main__':

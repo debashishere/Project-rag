@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Finds the pieces of a project that matter for one task, so an AI reads less. See README.md."""
-import argparse, fnmatch, hashlib, http.client, json, math, operator, os, re, socket, sqlite3, subprocess, sys, tempfile, time
+import argparse, contextlib, fnmatch, hashlib, http.client, json, math, operator, os, re, socket, sqlite3, subprocess, sys, tempfile, time
 from array import array
 from collections import Counter
 from pathlib import Path
@@ -234,12 +234,26 @@ def vector_texts(db, settings):
     return result
 
 
-def forget_vectors(db, project):
-    """Removed text also loses its vectors. Gives the texts that still need one: {key: text}."""
+def ensure_vectors_table(db):
     db.execute('CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, vector BLOB)')
-    wanted = dict(vector_texts(db, project.vectors).values()) if project.vectors else {}
+
+
+def query_text(settings, text):
+    return ((settings or {}).get('query', '') + text)[:MAX_TEXT]
+
+
+def prune_vectors(db, wanted):
+    """Removed text also loses its vectors. Returns remaining stored vector keys."""
+    ensure_vectors_table(db)
     known = {key for key, in db.execute('SELECT key FROM vectors')}
     db.executemany('DELETE FROM vectors WHERE key = ?', [(key,) for key in known - wanted.keys()])
+    return known
+
+
+def missing_vectors(db, project):
+    """Gives the texts that still need a vector: {key: text}."""
+    wanted = dict(vector_texts(db, project.vectors).values()) if project.vectors else {}
+    known = prune_vectors(db, wanted)
     return {key: text for key, text in wanted.items() if key not in known}
 
 
@@ -342,53 +356,53 @@ def index_history(db, source, folder):
 def index(project, seconds=None):
     for source in project.sources:
         project.folder(source)  # A wrong path must not empty the index
-    db = connect(project, must_exist=False)
     count = Counter()
-    with db:  # All of it or nothing
-        for source in project.sources:
-            index_history(db, source['name'], project.folder(source))
-        known = {(s, p): (i, h) for i, s, p, h in db.execute('SELECT id, source, path, hash FROM files')}
-        for source in project.sources:
-            for path, full in project.files(source):
-                try:
-                    data = full.read_bytes()
-                except OSError:
-                    count['unreadable'] += 1
-                    continue
-                text = data.decode('utf-8', 'replace')
-                if len(data) > MAX_FILE or '\0' in text[:2000]:
-                    count['too big'] += 1
-                    continue
-                if KEYS.search(text):
-                    count['with a key'] += 1  # Stays out, and an older copy is removed below
-                    continue
-                digest = hashlib.sha1(data).hexdigest()
-                old = known.pop((source['name'], path), None)
-                if old and old[1] == digest:
-                    count['same'] += 1
-                    continue
-                if old:
-                    forget(db, old[0])
-                count['changed' if old else 'new'] += 1
-                file = db.execute('INSERT INTO files (source, path, hash) VALUES (?, ?, ?)', (source['name'], path, digest)).lastrowid
-                for first, last, title, body in pieces(path, text):
-                    piece = db.execute('INSERT INTO pieces (file, first, last, kind, title, body) VALUES (?, ?, ?, ?, ?, ?)',
-                                       (file, first, last, kind_of(path), title, body)).lastrowid
-                    db.execute('INSERT INTO search (rowid, path, title, body) VALUES (?, ?, ?, ?)',
-                               (piece, ' '.join(words(path)), ' '.join(words(title)), ' '.join(words(body))))
-        for file, _ in known.values():
-            forget(db, file)
-            count['removed'] += 1
-        if count.keys() & {'new', 'changed', 'removed'}:
-            index_links(db)
-        if count.keys() & {'changed', 'removed'}:  # Otherwise the words of old text stay in the file
-            db.execute("INSERT INTO search (search) VALUES ('optimize')")
-        missing = forget_vectors(db, project)
-    if missing:
-        try:
-            count['new vectors'] = add_vectors(db, project, missing, seconds or project.vectors.get('seconds', 60))
-        except NoVectors as err:
-            print(f'rag: vectors: {err}', file=sys.stderr)
+    with contextlib.closing(connect(project, must_exist=False)) as db:
+        with db:  # All of it or nothing
+            for source in project.sources:
+                index_history(db, source['name'], project.folder(source))
+            known = {(s, p): (i, h) for i, s, p, h in db.execute('SELECT id, source, path, hash FROM files')}
+            for source in project.sources:
+                for path, full in project.files(source):
+                    try:
+                        data = full.read_bytes()
+                    except OSError:
+                        count['unreadable'] += 1
+                        continue
+                    text = data.decode('utf-8', 'replace')
+                    if len(data) > MAX_FILE or '\0' in text[:2000]:
+                        count['too big'] += 1
+                        continue
+                    if KEYS.search(text):
+                        count['with a key'] += 1  # Stays out, and an older copy is removed below
+                        continue
+                    digest = hashlib.sha1(data).hexdigest()
+                    old = known.pop((source['name'], path), None)
+                    if old and old[1] == digest:
+                        count['same'] += 1
+                        continue
+                    if old:
+                        forget(db, old[0])
+                    count['changed' if old else 'new'] += 1
+                    file = db.execute('INSERT INTO files (source, path, hash) VALUES (?, ?, ?)', (source['name'], path, digest)).lastrowid
+                    for first, last, title, body in pieces(path, text):
+                        piece = db.execute('INSERT INTO pieces (file, first, last, kind, title, body) VALUES (?, ?, ?, ?, ?, ?)',
+                                           (file, first, last, kind_of(path), title, body)).lastrowid
+                        db.execute('INSERT INTO search (rowid, path, title, body) VALUES (?, ?, ?, ?)',
+                                   (piece, ' '.join(words(path)), ' '.join(words(title)), ' '.join(words(body))))
+            for file, _ in known.values():
+                forget(db, file)
+                count['removed'] += 1
+            if count.keys() & {'new', 'changed', 'removed'}:
+                index_links(db)
+            if count.keys() & {'changed', 'removed'}:  # Otherwise the words of old text stay in the file
+                db.execute("INSERT INTO search (search) VALUES ('optimize')")
+            missing = missing_vectors(db, project)
+        if missing:
+            try:
+                count['new vectors'] = add_vectors(db, project, missing, seconds or project.vectors.get('seconds', 60))
+            except NoVectors as err:
+                print(f'rag: vectors: {err}', file=sys.stderr)
     return count
 
 
@@ -401,6 +415,24 @@ class Index:
         self.total = self.db.execute('SELECT count(*) FROM pieces').fetchone()[0]
         self.asked = {}  # The vector of each text, so that one pack asks the model once
         self.vectors = None  # Read at the first question
+
+    def close(self):
+        self.db.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def use_shared_vectors(self, shared_path, task=None):
+        """Attaches a shared vector database and loads any precomputed query vector for task."""
+        self.db.execute('ATTACH ? AS shared', (str(shared_path),))
+        self.db.execute('DROP TABLE IF EXISTS main.vectors')  # So that the name means the shared one
+        if task is not None:
+            row = self.db.execute('SELECT vector FROM tasks WHERE task = ?', (query_text(self.project.vectors, task),)).fetchone()
+            if row:
+                self.asked[task] = array('f', row[0])
 
     def hits(self, term, column=''):
         return self.db.execute('SELECT count(*) FROM search WHERE search MATCH ?', (f'{column}"{term}"',)).fetchone()[0]
@@ -422,7 +454,7 @@ class Index:
             self.asked[text] = None
             try:
                 with Model(self.project, 20) as model:
-                    self.asked[text] = model.embed([(self.project.vectors.get('query', '') + text)[:MAX_TEXT]])[0]
+                    self.asked[text] = model.embed([query_text(self.project.vectors, text)])[0]
             except NoVectors as err:
                 print(f'rag: keywords only: {err}', file=sys.stderr)
         return self.asked[text]
@@ -434,7 +466,9 @@ class Index:
         if self.vectors is None:
             try:
                 saved = dict(self.db.execute('SELECT key, vector FROM vectors'))
-            except sqlite3.OperationalError:  # Switched on after the last index
+            except sqlite3.OperationalError as err:  # Switched on after the last index
+                if 'no such table' not in str(err):
+                    raise
                 saved = {}
             keys = vector_texts(self.db, self.project.vectors)
             self.vectors = {piece: array('f', saved[key]) for piece, (key, _) in keys.items() if key in saved}
@@ -534,10 +568,22 @@ class Index:
             score = Counter({piece: value / top for piece, value in score.items()})
             for piece in sorted(near, key=near.get, reverse=True)[:400]:
                 score[piece] += W['piece'] * near[piece]
+        ranked = score.most_common()
+        if not ranked:
+            return []
+        rows = {}
+        for start in range(0, len(ranked), 500):
+            batch = [piece for piece, _ in ranked[start:start + 500]]
+            for pid, *rest in self.db.execute(
+                f'SELECT p.id, f.source, f.path, p.first, p.last, p.kind, p.title, p.body FROM pieces p JOIN files f ON f.id = p.file WHERE p.id IN ({",".join("?" * len(batch))})',
+                batch,
+            ):
+                rows[pid] = rest
         result, seen = [], Counter()
-        for piece, value in score.most_common():
-            row = self.db.execute('SELECT f.source, f.path, p.first, p.last, p.kind, p.title, p.body FROM pieces p JOIN files f ON f.id = p.file WHERE p.id = ?', (piece,)).fetchone()
-            hit = dict(zip(('source', 'path', 'first', 'last', 'kind', 'title', 'body', 'score'), (*row, value)))
+        for piece, value in ranked:
+            if piece not in rows:
+                continue
+            hit = dict(zip(('source', 'path', 'first', 'last', 'kind', 'title', 'body', 'score'), (*rows[piece], value)))
             seen[hit['source'], hit['path']] += 1
             if seen[hit['source'], hit['path']] <= per_file:
                 result.append(hit)
@@ -565,6 +611,16 @@ class Index:
 
 def pack(index, task, budget, changed_source=None, changed=()):
     """The best pieces for one task, never more than the budget."""
+    saved_vectors = index.project.vectors
+    if saved_vectors and not saved_vectors.get('pack'):
+        index.project.vectors = None  # Measured: they help a search, but not a pack
+    try:
+        return _build_pack(index, task, budget, changed_source, changed)
+    finally:
+        index.project.vectors = saved_vectors
+
+
+def _build_pack(index, task, budget, changed_source=None, changed=()):
     if changed:
         task += '\n' + '\n'.join(changed)
     out = ['# Context pack', '', f'Found by {"keywords and meaning" if index.near(task) else "keyword search"}. It can miss something, and a file can have changed: open the real file before you change it.', '']
@@ -650,36 +706,34 @@ def main():
         count = index(project, 24 * 3600 if args.wait else None)
         print(', '.join(f'{n} {what}' for what, n in count.items()) or 'No files found. Check "sources"')
         return
-    found = Index(project)
-    if args.command == 'search':
-        unknown = set(args.source) - {s['name'] for s in project.sources}
-        if unknown:
-            raise Problem(f'Unknown source: {", ".join(unknown)}')
-        hits = found.search(' '.join(args.text), args.kind, args.source, args.n)
-        folders = {s['name']: project.folder(s) for s in project.sources}
-        for hit in hits:
-            print(f'{folders[hit["source"]] / hit["path"]}:{hit["first"]}-{hit["last"]}  {hit["title"]}')
-            if args.full:
-                print(hit['body'] + '\n')
-        if not hits:
-            print('Nothing found')
-    else:
-        if project.vectors and not project.vectors.get('pack'):
-            project.vectors = None  # Measured: they help a search, but not a pack
-        task = sys.stdin.read() if args.task == '-' else Path(args.task).read_text()
-        if not task.strip():
-            raise Problem('The task is empty')
-        source, changed = None, []
-        if args.changed:
-            source, _, commit = args.changed.partition(':')
-            folder = next((project.folder(s) for s in project.sources if s['name'] == source), None)
-            if not folder or not commit:
-                raise Problem('--changed needs SOURCE:COMMIT, with a source from the settings')
-            git = subprocess.run(['git', '-C', folder, 'diff', '--name-only', '--relative', '--end-of-options', commit, '--'], capture_output=True, text=True)
-            if git.returncode:
-                raise Problem(f'git: {git.stderr.strip()}')
-            changed = git.stdout.split('\n')[:-1]
-        print(pack(found, task, args.budget, source, changed)[0])
+    with Index(project) as found:
+        if args.command == 'search':
+            unknown = set(args.source) - {s['name'] for s in project.sources}
+            if unknown:
+                raise Problem(f'Unknown source: {", ".join(unknown)}')
+            hits = found.search(' '.join(args.text), args.kind, args.source, args.n)
+            folders = {s['name']: project.folder(s) for s in project.sources}
+            for hit in hits:
+                print(f'{folders[hit["source"]] / hit["path"]}:{hit["first"]}-{hit["last"]}  {hit["title"]}')
+                if args.full:
+                    print(hit['body'] + '\n')
+            if not hits:
+                print('Nothing found')
+        else:
+            task = sys.stdin.read() if args.task == '-' else Path(args.task).read_text()
+            if not task.strip():
+                raise Problem('The task is empty')
+            source, changed = None, []
+            if args.changed:
+                source, _, commit = args.changed.partition(':')
+                folder = next((project.folder(s) for s in project.sources if s['name'] == source), None)
+                if not folder or not commit:
+                    raise Problem('--changed needs SOURCE:COMMIT, with a source from the settings')
+                git = subprocess.run(['git', '-C', folder, 'diff', '--name-only', '--relative', '--end-of-options', commit, '--'], capture_output=True, text=True)
+                if git.returncode:
+                    raise Problem(f'git: {git.stderr.strip()}')
+                changed = git.stdout.split('\n')[:-1]
+            print(pack(found, task, args.budget, source, changed)[0])
 
 
 if __name__ == '__main__':
