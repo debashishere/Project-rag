@@ -143,6 +143,17 @@ class RagTest(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):  # The server ended
             os.kill(int((self.dir / 'model/pid').read_text()), 0)
 
+    def test_the_pack_command_uses_vectors_only_when_told(self):
+        self.with_vectors()
+        rag.index(self.project)
+        settings = json.loads((self.dir / 'rag.json').read_text())
+        for pack, asked in ((False, False), (True, True)):
+            settings['vectors']['pack'] = pack
+            self.write('rag.json', json.dumps(settings))
+            self.seen()
+            subprocess.run([sys.executable, Path(rag.__file__), '--config', self.dir / 'rag.json', 'pack', '-'], input='money', text=True, check=True, capture_output=True)
+            self.assertEqual(bool(self.seen()), asked)
+
     def test_secrets_are_not_embedded_and_removed_text_loses_its_vectors(self):
         self.with_vectors()
         self.write('src/env.ts', 'const zebra = 1;')

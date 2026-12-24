@@ -143,7 +143,8 @@ session() {
 Rules of this project. They come before the instructions above:
 $(cat "$RUN/rules.md")"
   make_pack && extra="$extra
-Start with $PACK: files, notes and code that probably matter for this ticket. It finds only about half of the files, so search further where the ticket asks for more, and open the real file before you change it. More pieces: \`RAG_CONFIG=$RAG_SETTINGS $RAG search \"words\"\` (add --kind code, test or doc)."
+Start with $PACK: files, notes and code that probably matter for this ticket. It finds only about half of the files, and the real file counts, not the pack: open it before you change it.
+To find where something is done, ask in a short sentence before you use grep: \`RAG_CONFIG=$RAG_SETTINGS $RAG search --kind code \"who may cancel an order\"\` (or --kind test, doc). It knows the work up to the start of this session. Use grep for an exact name that you already know."
   journal "$what $([ -n "$AGAIN" ] && echo continued || echo started) in a new Claude"
   say "$ITEM: $what $([ -n "$AGAIN" ] && echo continued || echo started)"
   (cd "$BUILD" && printf '%s\n\n%s\n' "$prompt" "$extra" | "$CLAUDE" -p --name "$what $ITEM" --output-format stream-json --verbose \

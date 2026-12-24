@@ -664,6 +664,8 @@ def main():
         if not hits:
             print('Nothing found')
     else:
+        if project.vectors and not project.vectors.get('pack'):
+            project.vectors = None  # Measured: they help a search, but not a pack
         task = sys.stdin.read() if args.task == '-' else Path(args.task).read_text()
         if not task.strip():
             raise Problem('The task is empty')

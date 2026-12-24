@@ -100,7 +100,7 @@ The same 23 tickets. The weights were chosen with the other 23, and this half wa
 - **`pack`: no proven gain.** The differences in the file list are so small that they can be chance, and the code in the pack did not get better.
 - **`search`: a clear gain.** It finds about twice as many of the files. `search` has only the keywords, `pack` also has the git history and the imports, and these already find most of what the vectors find.
 
-So vectors are off by default. Switch them on when you use `search` a lot.
+So vectors are off by default. Switched on, they serve only `search`; `"pack": true` inside `vectors` uses them for `pack` too.
 
 What it costs, on a Mac with M4 and 16 GB that was also doing other work, for 874 files in 4,251 pieces:
 
