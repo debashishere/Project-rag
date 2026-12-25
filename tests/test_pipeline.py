@@ -317,6 +317,17 @@ class PipelineTest(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(self.run_pipeline('run'), 0, self.out)
 
+    def test_a_new_build_folder_goes_on_with_the_finished_tickets(self):
+        self.queue('1', '2')
+        with open(self.main / '.pipeline/config.sh', 'a') as config:
+            config.write("INSTALL='echo installed >> $T/calls'\n")
+        self.env['T'] = str(self.t)
+        self.assertEqual(self.run_pipeline('run', '1'), 0, self.out)
+        self.sh('git worktree remove --force ../shop-build')
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)
+        self.assertIn('build 1', self.sh('cat ../shop-build/src/page.js'))
+        self.assertEqual(self.lines('calls').count('installed'), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

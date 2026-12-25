@@ -91,8 +91,12 @@ rm -f "$RUN/stop"
 command -v caffeinate >/dev/null && caffeinate -i -w $$ &
 
 if [ ! -d "$BUILD" ]; then
-  say "First time: making the build folder $BUILD"
-  git -C "$MAIN" worktree add --detach "$BUILD" "$BASE" >/dev/null || stop_with "the build folder could not be made"
+  # When the folder was deleted later, the new one goes on after the last finished ticket
+  from=$BASE last=$(tail -1 "$RUN/done.txt")
+  [ -n "$last" ] && git -C "$MAIN" show-ref -q --verify "refs/heads/$(branch_for "$last")" && from=$(branch_for "$last")
+  say "Making the build folder $BUILD from $from"
+  git -C "$MAIN" worktree add --detach "$BUILD" "$from" >/dev/null || stop_with "the build folder could not be made"
+  rm -f "$RUN/installed"
 fi
 for skill in solid-code bug-hunt; do
   git -C "$MAIN" cat-file -e "$BASE:.claude/skills/$skill/SKILL.md" 2>/dev/null || stop_with "the skill $skill is not committed on $BASE. See step 3 in docs/MANUAL.md"
