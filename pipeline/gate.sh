@@ -14,18 +14,19 @@ no() { bad=1; echo "$*"; }
 
 # 1. What was added. Tests and the test tools may write to the console
 added() { [ $# -eq 0 ] || git diff -U0 "$START"..HEAD -- "$@" | grep -E '^\+[^+]' | cut -c2-; }
+is_test() { echo "$1" | grep -qE "$TEST_FILES"; }
+changed() { git -c core.quotePath=false diff --name-only --diff-filter=AMR "$START"..HEAD -- "$@" | grep -vE '\.(md|txt|rst|json|ya?ml|lock)$'; }
 CODE=() TESTS=()
-while read -r file; do
-  [ -n "$file" ] || continue
-  if echo "$file" | grep -qE "$TEST_FILES"; then TESTS+=(":(top,literal)$file"); else CODE+=(":(top,literal)$file"); fi
-done < <(git -c core.quotePath=false diff --name-only --diff-filter=AMR "$START"..HEAD -- "$@" | grep -vE '\.(md|txt|rst|json|ya?ml|lock)$')
+while read -r file; do [ -z "$file" ] || is_test "$file" || CODE+=(":(top,literal)$file"); done < <(changed "$@")
+while read -r file; do [ -n "$file" ] && is_test "$file" && TESTS+=(":(top,literal)$file"); done < <(changed .) # Often outside of the code folders
 found=$(added ${CODE[@]+"${CODE[@]}"} | grep -nE 'console\.(log|debug)\(|\bdebugger\b|@ts-(ignore|nocheck|expect-error)|(eslint|oxlint|biome)-(disable|ignore)|\bbreakpoint\(\)|# (noqa|type: ignore)|\b(TODO|FIXME|HACK|XXX)\b')
 [ -z "$found" ] || no "Left-over or switched-off checks in the code: $(echo "$found" | head -3 | cut -c1-140 | tr '\n' ';')"
 found=$(added ${TESTS[@]+"${TESTS[@]}"} | grep -nE '\b(describe|it|test)\.(only|skip|todo)\(|\bx(it|describe)\(|pytest\.mark\.(skip|xfail)|@unittest\.skip|\bt\.Skip\(')
 [ -z "$found" ] || no "Tests switched off: $(echo "$found" | head -3 | cut -c1-140 | tr '\n' ';')"
 found=$(added . | grep -cE 'AIza[0-9A-Za-z_-]{30}|sk_live_|AKIA[0-9A-Z]{16}|gh[pousr]_[0-9A-Za-z]{20}|-----BEGIN [A-Z ]*PRIVATE')
 [ "$found" = 0 ] || no "Something that looks like a real key was committed"
-found=$(git diff --name-only --diff-filter=D "$START"..HEAD | grep -E "$TEST_FILES")
+# Also when it was renamed to something that is no test
+found=$(git -c core.quotePath=false diff --name-status --diff-filter=DR "$START"..HEAD | while IFS=$'\t' read -r _ old new; do is_test "$old" && ! is_test "$new" && echo "$old"; done)
 [ -z "$found" ] || no "Test files were deleted: $(echo "$found" | tr '\n' ' ')"
 found=$(git diff --name-only "$START"..HEAD | grep -E '(^|/)\.env(\.local|\.production)?$|^\.pipeline/')
 [ -z "$found" ] || no "Private files were committed: $(echo "$found" | tr '\n' ' ')"

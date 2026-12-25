@@ -245,7 +245,8 @@ must_test() {
   grep -qiE '^[-* ]*risk: *low' "$RUN/results/$ITEM-hunt.txt" || return 0
   local risky=${RISKY:-.}
   risky=${risky//\\|/|}
-  git -C "$BUILD" diff --name-only "$START"..HEAD | grep -qE "$risky" && return 0 # Without a list, everything is risky
+  # Without a list, everything is risky. A renamed file counts with both names. Only a clear "not found" is safe
+  git -C "$BUILD" -c core.quotePath=false diff --name-only --no-renames "$START"..HEAD | grep -E "$risky" >/dev/null; [ $? -eq 1 ] || return 0
   [ $(($(grep -c . "$RUN/untested.txt") + 1)) -ge "$BUNDLE" ]
 }
 

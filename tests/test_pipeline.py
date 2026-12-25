@@ -247,6 +247,34 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('x | the file did not run', done.stdout)
         self.assertIn('button is gone', done.stdout)
 
+    def adds(self, commands):
+        """Claude also does this in each session."""
+        claude = self.t / 'bin/claude'
+        claude.write_text(claude.read_text().replace('git add -A;', commands + '; git add -A;'))
+
+    def test_finds_tests_that_were_switched_off_or_moved_away_anywhere(self):
+        for commands, reason in (('mkdir -p tests; echo "it.skip(1)" >> tests/a.test.js', 'Tests switched off'),
+                                 ('[ ! -e tests/zähler.js ] || git rm -q tests/zähler.js', 'Test files were deleted'),
+                                 ('[ ! -e tests/zähler.js ] || git mv tests/zähler.js src/old.js', 'Test files were deleted')):
+            with self.subTest(commands):
+                self.setUp()
+                self.sh('mkdir tests && seq 50 > tests/zähler.js && git add -A && git commit -qm tests')  # Outside of CODE_PATHS
+                self.queue('1')
+                self.adds(commands)
+                self.assertEqual(self.run_pipeline('run'), 1)
+                self.assertIn(reason, self.out)
+
+    def test_a_risky_file_is_seen_whatever_its_name_and_also_when_renamed(self):
+        for commands in ('mkdir -p src/pay; echo "// $n" >> src/pay/zähler.js', '[ ! -e src/pay/a.js ] || git mv src/pay/a.js src/other.js'):
+            with self.subTest(commands):
+                self.setUp()
+                self.sh('mkdir src/pay && seq 50 > src/pay/a.js && git add -A && git commit -qm pay')
+                self.settings(risky='^src/pay/')
+                self.queue('1', '2')
+                self.adds(commands)
+                self.assertEqual(self.run_pipeline('run'), 0, self.out)
+                self.assertEqual(self.lines('calls').count('test run'), 2)
+
 
 if __name__ == '__main__':
     unittest.main()
