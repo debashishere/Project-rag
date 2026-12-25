@@ -147,9 +147,9 @@ session() {
   if [ -n "$AGAIN" ]; then
     extra="An earlier session worked on this and did not finish. Read the lines about $(name "$ITEM") in $RUN/JOURNAL.md, then look at \`git log\`, \`git status\` and $RESULT.before if it exists, and continue from there."
     [ -s "$RUN/gate-$ITEM" ] && extra="$extra The checks after your work refused it. Fix the causes in the code, not the checks, then run only the tests that failed. What failed: $(cat "$RUN/gate-$ITEM")"
-  elif [ -e "$RUN/must-test" ] && [ "$what" != build ]; then
-    local pending; pending=$(ls -1t "$RUN"/gate-* 2>/dev/null | head -1)
-    [ -s "$pending" ] && extra="An earlier test run failed. Fix the causes in the code, not the checks. What failed: $(cat "$pending")"
+  fi
+  if [ "$what" != build ] && [ -s "$RUN/must-test" ] && ! cmp -s "$RUN/must-test" "$RUN/gate-$ITEM"; then
+    extra="$extra An earlier test run failed. Fix the causes in the code, not the checks. What failed: $(cat "$RUN/must-test")"
   fi
   prompt=$(sed -e "s|@NAME@|$(name "$ITEM")|g" -e "s|@ITEM@|$ITEM|g" -e "s|@BUILD@|$BUILD|g" -e "s|@BRANCH@|$BRANCH|g" -e "s|@NOTES@|$NOTES|g" -e "s|@RUN@|$RUN|g" -e "s|@RESULT@|$RESULT|g" -e "s|@GROUP@|$GROUP|g" -e "s|@START@|$START|g" "$([ -f "$RUN/$template" ] && echo "$RUN/$template" || echo "$KIT/prompts/$template")")
   [ -s "$RUN/rules.md" ] && prompt="$prompt
@@ -224,13 +224,14 @@ settle_tests() {
   local tested sha code; read -r tested sha < "$RUN/testing"
   "$KIT/github.sh" "$BUILD" "$tested" "$1" "$sha" > "$RUN/gate-$ITEM"; code=$?
   [ $code -eq 2 ] && no_answer
-  rm -f "$RUN/testing"
   if [ $code -eq 0 ]; then
-    rm -f "$RUN"/gate-* "$RUN/must-test"
+    rm -f "$RUN"/gate-* "$RUN/must-test"; rm -f "$RUN/testing"
     journal "every test passed on GitHub, up to $(name "$tested")"; return 0
   fi
-  touch "$RUN/must-test"
   [ "$tested" = "$ITEM" ] || { printf '%s\n' "These tests ran on the work up to $(name "$tested"), before $(name "$ITEM"):" | cat - "$RUN/gate-$ITEM" > "$RUN/gate.new"; mv "$RUN/gate.new" "$RUN/gate-$ITEM"; }
+  # must-test keeps the report until every test passes. Written before testing goes away, so that a kill loses nothing
+  cp "$RUN/gate-$ITEM" "$RUN/gate.new" && mv "$RUN/gate.new" "$RUN/must-test" || stop_with "$ITEM: the failed tests could not be written down"
+  rm -f "$RUN/testing"
   refused "tests on GitHub, up to $(name "$tested")," "$1"
   return 1
 }

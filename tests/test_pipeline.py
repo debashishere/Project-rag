@@ -196,6 +196,24 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.run_pipeline('run'), 0, self.out)
         self.assertEqual(self.lines('calls').count('build 2'), 2)
 
+    def test_a_failure_reaches_the_next_hunt_also_after_a_crash(self):
+        self.queue('1', '2', '3')
+        self.assertEqual(self.run_pipeline('run', '2', FAKE='1:build:risky 2:build:nocode', GH_FAILS='1'), 1)
+        self.assertEqual(self.run_pipeline('run', FAKE='3:hunt:crash', GH_FAILS='1'), 1)
+        (self.t / 'prompt-hunt-3').unlink()
+        self.assertEqual(self.run_pipeline('run', GH_FAILS='1'), 0, self.out)
+        self.assertIn('button is gone', '\n'.join(self.lines('prompt-hunt-3')))
+
+    def test_a_kill_while_a_failure_is_written_down_does_not_lose_it(self):
+        self.queue('1', '2')
+        for tool in ('touch', 'mv'):  # kill -9 at the moment the failure is saved
+            (self.t / 'bin' / tool).write_text(f'#!/bin/bash\ncase "$*" in *must-test) [ -e "$T/killed" ] || {{ /usr/bin/touch "$T/killed"; kill -9 $PPID; exit 1; }} ;; esac\nexec $(PATH=/bin:/usr/bin command -v {tool}) "$@"\n')
+            (self.t / 'bin' / tool).chmod(0o755)
+        self.assertEqual(self.run_pipeline('run', FAKE='1:build:risky 2:build:nocode', GH_FAILS='2'), -9)
+        self.run_pipeline('run', GH_FAILS='2')
+        self.run_pipeline('run', GH_FAILS='2')
+        self.assertIn('button is gone', '\n'.join(self.lines('prompt-hunt-1')))
+
 
 if __name__ == '__main__':
     unittest.main()
