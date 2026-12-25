@@ -38,9 +38,13 @@ esac
 
 REPORTS=$(mktemp -d)
 gh run download "$ID" --dir "$REPORTS" >> "$LOG" 2>&1
-python3 "$RUN/report.py" "$REPORTS" "$LOG"
+gh run view "$ID" --log-failed 2>/dev/null | cut -f3- | sed $'s/\x1b\\[[0-9;]*m//g' | cut -c1-300 | tail -150 > "$REPORTS/end"
+FAILED=$(python3 "$RUN/report.py" "$REPORTS" "$LOG")
+# For example an error outside of every test, or a report in another format
+[ -n "$FAILED" ] || FAILED="No report names a failed test. The end of the output on GitHub: $(grep '[^[:space:]]' "$REPORTS/end" | tail -40)"
+echo "$FAILED"
 gh run view "$ID" --json jobs --jq '.jobs[] | select(.conclusion == "failure") | "Failed job: " + .name + ", step: " + ([.steps[] | select(.conclusion == "failure") | .name] | join(", "))'
-gh run view "$ID" --log-failed 2>/dev/null | cut -f3- | cut -c1-300 | tail -150 >> "$LOG"
+cat "$REPORTS/end" >> "$LOG"
 echo "Everything that failed is in $LOG"
 rm -rf "$REPORTS"
 exit 1

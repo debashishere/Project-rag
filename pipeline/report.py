@@ -6,15 +6,14 @@ folder, log = sys.argv[1:]
 failures = []
 for path in glob.glob(folder + '/**/*.json', recursive=True):  # Jest and Vitest
     try:
-        suites = json.load(open(path))['testResults']
+        for suite in json.load(open(path))['testResults']:
+            name = re.sub(r'^/home/runner/work/[^/]+/[^/]+/', '', suite['name'])
+            failed = [t for t in suite['assertionResults'] if t['status'] == 'failed']
+            if not failed and suite['status'] == 'failed':  # The file itself did not run
+                failures.append((name, 'the file did not run', suite.get('message') or ''))
+            failures += [(name, t['fullName'], '\n'.join(t.get('failureMessages') or [])) for t in failed]
     except (ValueError, KeyError, TypeError):
         continue  # Another kind of file
-    for suite in suites:
-        name = re.sub(r'^/home/runner/work/[^/]+/[^/]+/', '', suite['name'])
-        failed = [t for t in suite['assertionResults'] if t['status'] == 'failed']
-        if not failed and suite['status'] == 'failed':  # The file itself did not run
-            failures.append((name, 'the file did not run', suite.get('message', '')))
-        failures += [(name, t['fullName'], '\n'.join(t.get('failureMessages') or [])) for t in failed]
 for path in glob.glob(folder + '/**/*.xml', recursive=True):  # JUnit, which pytest and most others can write
     try:
         cases = list(ElementTree.parse(path).iter('testcase'))

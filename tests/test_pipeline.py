@@ -30,10 +30,12 @@ case "$1 $2" in
   "issue view") echo "Ticket $3 about the page" ;;
   "run list") [ -n "${GH_OFF:-}" ] || ! git ls-remote --exit-code origin "refs/heads/$4" | grep -q "$6" || echo 7 ;;
   "run view") case "$*" in
+      *--log-failed*) printf 'tests\tRun\t%s\n' "Unhandled Errors" "TypeError: boom" ;;
       *status,conclusion*) [ -n "${GH_CANCELLED:-}" ] && [ ! -e "$T/rerun" ] && { [ -e "$T/looked" ] && echo "completed cancelled" || echo "in_progress "; touch "$T/looked"; exit; }; echo "test run" >> "$T/calls"; [ "$(grep -c 'test run' "$T/calls")" -le "${GH_FAILS:-0}" ] && echo "completed failure" || echo "completed success" ;;
       *) echo "Failed job: tests" ;; esac ;;
   "run rerun") touch "$T/rerun" ;;
-  "run download") echo '<testsuite><testcase classname="page" name="opens"><failure message="button is gone"/></testcase></testsuite>' > "$5/report.xml" ;;
+  "run download") [ -n "${GH_GREEN_REPORT:-}" ] && { echo '{"success":false,"testResults":[{"name":"a","status":"passed","assertionResults":[]}]}' > "$5/report.json"; exit; }
+    echo '<testsuite><testcase classname="page" name="opens"><failure message="button is gone"/></testcase></testsuite>' > "$5/report.xml" ;;
 esac
 '''
 
@@ -229,6 +231,21 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.done(), [])
         self.assertEqual(self.run_pipeline('run', GH_CANCELLED='1'), 0, self.out)
         self.assertEqual(self.done(), ['1'])
+
+    def test_the_cause_is_told_when_no_test_failed(self):
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run', GH_FAILS='1', GH_GREEN_REPORT='1'), 0, self.out)
+        self.assertIn('TypeError: boom', '\n'.join(self.lines('prompt-hunt-1')))
+
+    def test_the_report_reader_survives_files_it_does_not_know(self):
+        reports = self.t / 'reports'
+        reports.mkdir()
+        (reports / 'a.json').write_text('{"testResults": [{"name": "x", "status": "failed", "message": null, "assertionResults": []}, {"other": 1}]}')
+        (reports / 'b.xml').write_text('<testsuite><testcase name="opens"><failure message="button is gone"/></testcase></testsuite>')
+        done = subprocess.run(['python3', KIT / 'report.py', reports, self.t / 'log'], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('x | the file did not run', done.stdout)
+        self.assertIn('button is gone', done.stdout)
 
 
 if __name__ == '__main__':
