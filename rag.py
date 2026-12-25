@@ -341,11 +341,11 @@ def git(folder, *args):
 
 def index_history(db, source, folder):
     """The commits of this folder: which files changed for which words. Nothing when it has no git."""
-    log = git(folder, 'log', '--no-merges', '-n', '3000', '--relative', '--name-only', '--format=%x01%H%x02%B%x02')
+    log = git(folder, 'log', '--no-merges', '-n', '3000', '--relative', '--name-only', '-z', '--format=%x01%H%x02%B%x02')
     now = {}
     for entry in log.stdout.split('\1')[1:] if log.returncode == 0 else []:
         commit, message, files = entry.split('\2', 2)
-        files = [f for f in files.split('\n') if f.strip()]
+        files = [f.strip('\n') for f in files.split('\0') if f.strip()]
         if files and len(files) <= 60 and not KEYS.search(message):  # A huge commit says little about any file
             now[commit] = (message, files)
     known = dict(db.execute('SELECT hash, id FROM commits WHERE source = ?', (source,)))
@@ -753,10 +753,10 @@ def main():
                 folder = next((project.folder(s) for s in project.sources if s['name'] == source), None)
                 if not folder or not commit:
                     raise Problem('--changed needs SOURCE:COMMIT, with a source from the settings')
-                git = subprocess.run(['git', '-C', folder, 'diff', '--name-only', '--relative', '--end-of-options', commit, '--'], capture_output=True, text=True)
+                git = subprocess.run(['git', '-C', folder, 'diff', '--name-only', '-z', '--relative', '--end-of-options', commit, '--'], capture_output=True, text=True)
                 if git.returncode:
                     raise Problem(f'git: {git.stderr.strip()}')
-                changed = git.stdout.split('\n')[:-1]
+                changed = git.stdout.split('\0')[:-1]
             print(pack(found, task, args.budget, source, changed)[0])
 
 

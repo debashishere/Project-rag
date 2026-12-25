@@ -287,6 +287,25 @@ class RagTest(unittest.TestCase):
         with self.assertRaisesRegex(rag.Problem, 'index is empty'):
             self.found('claim')
 
+    def test_git_knows_files_with_unusual_names(self):
+        names = ['src/zähler.ts', 'src/a "b" c.ts']
+        self.git('init', '-q')
+        for n, name in enumerate(names):
+            self.write(name, f'export function takenThings{n}() {{}}\n')
+            self.write(f'src/user{n}.ts', f'takenThings{n}();\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'first')
+        rag.index(self.project)
+        with rag.Index(self.project) as idx:
+            files = json.loads(idx.db.execute('SELECT files FROM commits').fetchone()[0])
+        self.assertLessEqual(set(names), set(files))
+        self.assertIn('docs/rules.md', files)
+        for name in names:
+            self.write(name, 'export const x = 1;\n')
+        run = subprocess.run([sys.executable, Path(rag.__file__), '--config', self.dir / 'rag.json', 'pack', '-', '--changed', 'app:HEAD'], input='x', capture_output=True, text=True)
+        self.assertIn('src/user0.ts: takenThings0', run.stdout)
+        self.assertIn('src/user1.ts: takenThings1', run.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()
