@@ -328,6 +328,20 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('build 1', self.sh('cat ../shop-build/src/page.js'))
         self.assertEqual(self.lines('calls').count('installed'), 2)
 
+    def test_two_pushes_at_once_keep_their_own_reasons(self):
+        for name, first, last in (('red', 'self.fail("the red one")', 'time.sleep(3)'), ('green', 'pass', 'pass')):
+            (self.t / name / 'tests').mkdir(parents=True)
+            for part, body in (('test_rag', first), ('test_bench', 'pass'), ('test_pipeline', last)):
+                (self.t / name / f'tests/{part}.py').write_text(f'import time, unittest\nclass T(unittest.TestCase):\n    def test(self):\n        {body}\n')
+            self.sh('git init -q', self.t / name)
+        env = {**self.env, 'TMPDIR': str(self.t)}
+        red = subprocess.Popen([KIT.parent / 'hooks/pre-push'], cwd=self.t / 'red', env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        time.sleep(1.5)
+        green = subprocess.run([KIT.parent / 'hooks/pre-push'], cwd=self.t / 'green', env=env, capture_output=True, text=True)
+        told = red.communicate()[0]
+        self.assertEqual((green.returncode, red.returncode), (0, 1), green.stdout)
+        self.assertIn('the red one', told)
+
 
 if __name__ == '__main__':
     unittest.main()
