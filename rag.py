@@ -285,7 +285,7 @@ def connect(project, must_exist=True):
     if db.execute('PRAGMA user_version').fetchone()[0] != int(VERSION):
         if must_exist:
             raise Problem('The index is from another version. Make it again with: rag index')
-        db.executescript(f'''
+        script = f'''
             DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS pieces; DROP TABLE IF EXISTS search;
             DROP TABLE IF EXISTS commits; DROP TABLE IF EXISTS history;
             CREATE TABLE files (id INTEGER PRIMARY KEY, source TEXT, path TEXT, hash TEXT, UNIQUE (source, path));
@@ -296,7 +296,12 @@ def connect(project, must_exist=True):
             CREATE INDEX link_file ON links (file); CREATE INDEX link_target ON links (target);
             CREATE TABLE commits (id INTEGER PRIMARY KEY, source TEXT, hash TEXT, files TEXT, UNIQUE (source, hash));
             CREATE VIRTUAL TABLE history USING fts5 (body, tokenize = 'porter unicode61');
-            PRAGMA user_version = {VERSION};''')
+            PRAGMA user_version = {VERSION}'''
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('PRAGMA user_version').fetchone()[0] != int(VERSION):  # Not made by another run meanwhile
+                for statement in script.split(';'):
+                    db.execute(statement)
     return db
 
 
@@ -367,6 +372,7 @@ def index(project, seconds=None, grow=False):
     count, added = Counter(), Counter()
     with contextlib.closing(connect(project, must_exist=False)) as db:
         with db:  # All of it or nothing
+            db.execute('BEGIN IMMEDIATE')  # Another run ends first, so that what is read here stays true
             for source in project.sources:
                 index_history(db, source['name'], project.folder(source))
             known = {(s, p): (i, h) for i, s, p, h in db.execute('SELECT id, source, path, hash FROM files')}
@@ -427,6 +433,9 @@ class Index:
         self.project = project
         self.db = connect(project)
         self.total = self.db.execute('SELECT count(*) FROM pieces').fetchone()[0]
+        if not self.total:
+            self.db.close()
+            raise Problem('The index is empty. Make it with: rag index')
         self.asked = {}  # The vector of each text, so that one pack asks the model once
         self.vectors = None  # Read at the first question
 

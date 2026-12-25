@@ -270,6 +270,23 @@ class RagTest(unittest.TestCase):
             self.assertEqual(list(idx.asked['money']), [1.0, 0.0])
             self.assertTrue(idx.near('money'))
 
+    def test_index_runs_at_the_same_time_wait_for_each_other(self):
+        self.git('init', '-q')
+        for n in range(200):
+            self.write(f'src/many{n}.ts', f'export const many{n} = "claim";\n' * 20)
+        for message in ('first', 'second'):  # Once without an index, once with one
+            self.write('src/run.ts', f'export const {message} = 1;\n')
+            self.git('add', '.')
+            self.git('commit', '-qm', message)
+            runs = [subprocess.Popen([sys.executable, Path(rag.__file__), '--config', self.dir / 'rag.json', 'index'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for _ in range(4)]
+            self.assertEqual([run.communicate()[1] for run in runs], [''] * 4)
+            self.assertIn('src/run.ts', self.found(message))
+
+    def test_an_empty_index_is_told(self):
+        rag.connect(self.project, must_exist=False).close()  # What a kill during the first index leaves
+        with self.assertRaisesRegex(rag.Problem, 'index is empty'):
+            self.found('claim')
+
 
 if __name__ == '__main__':
     unittest.main()
