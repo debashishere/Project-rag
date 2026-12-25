@@ -1,5 +1,5 @@
 """Runs the real scripts on an invented project, with a stand-in for Claude and for GitHub."""
-import json, os, subprocess, tempfile, unittest
+import json, os, subprocess, tempfile, time, unittest
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parent.parent / 'pipeline'
@@ -300,6 +300,22 @@ class PipelineTest(unittest.TestCase):
                 self.queue('1')
                 self.assertEqual(self.run_pipeline('run', RAG=rag), 0, self.out)
                 self.assertEqual('**search problem**: no context pack' in (self.main / '.pipeline/JOURNAL.md').read_text(), told)
+
+    def test_no_second_claude_works_beside_one_that_outlived_its_run(self):
+        self.queue('1')
+        claude = self.t / 'bin/claude'
+        claude.write_text(claude.read_text().replace('prompt=$(cat);', '[ -e "$T/begun" ] || { touch "$T/begun"; sleep 5; touch "$T/ended"; exit 1; }; prompt=$(cat);'))
+        first = subprocess.Popen([KIT / 'pipeline.sh', 'run'], cwd=self.main, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while not (self.t / 'begun').exists():
+            time.sleep(0.05)
+        first.kill()
+        first.wait()
+        self.assertEqual(self.run_pipeline('run'), 1)
+        self.assertIn('its Claude is still working', self.out)
+        while not (self.t / 'ended').exists():
+            time.sleep(0.05)
+        time.sleep(0.5)
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)
 
 
 if __name__ == '__main__':

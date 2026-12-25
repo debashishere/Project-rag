@@ -130,6 +130,7 @@ Look for "Please confirm" in the results: there Claude had to choose a rule that
 | `the skill ... is not committed` | Step 3 is missing |
 | `the skill ... was not loaded` | Claude did not follow the process. `run` again |
 | `this check fails` | One of your `CHECKS`. The log has the reason |
+| `its Claude is still working` | The last run was killed hard, but its session goes on. Wait for its end, then `run` |
 | `another run is still going` | Only one run for each project at a time |
 
 ## Use only the RAG

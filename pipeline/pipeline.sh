@@ -78,6 +78,8 @@ esac
 # One run at a time. The lock of a run that was killed is taken over
 if ! mkdir "$RUN/lock" 2>/dev/null; then
   kill -0 "$(cat "$RUN/lock/pid" 2>/dev/null)" 2>/dev/null && stop_with "another run is still going"
+  orphan=$(cat "$RUN/lock/session" 2>/dev/null) # Two at once would work in the same folder
+  kill -0 "$orphan" 2>/dev/null && stop_with "the last run was killed, but its Claude is still working. Wait for its end, or stop process $orphan and its children"
 fi
 echo $$ > "$RUN/lock/pid"
 trap 'rm -rf "$RUN/lock"' EXIT
@@ -164,11 +166,13 @@ Start with $PACK: files, notes and code that probably matter for this ticket. It
 To find where something is done, ask in a short sentence before you use grep: \`RAG_CONFIG=$RAG_SETTINGS $RAG search --kind code \"who may cancel an order\"\` (or --kind test, doc). It knows the work up to the start of this session. Use grep for an exact name that you already know."
   journal "$what $([ -n "$AGAIN" ] && echo continued || echo started) in a new Claude"
   say "$ITEM: $what $([ -n "$AGAIN" ] && echo continued || echo started)"
-  (cd "$BUILD" && printf '%s\n\n%s\n' "$prompt" "$extra" | "$CLAUDE" -p --name "$what $ITEM" --output-format stream-json --verbose \
+  (bash -c 'echo $PPID' > "$RUN/lock/session" # This subshell lives as long as its Claude, also when the script is killed
+    cd "$BUILD" && printf '%s\n\n%s\n' "$prompt" "$extra" | "$CLAUDE" -p --name "$what $ITEM" --output-format stream-json --verbose \
     --permission-mode auto --permission-prompts none --add-dir "$NOTES" \
     --disallowedTools "Bash(git push *)" "Bash(git merge *)" "Bash(gh pr *)" "Bash(gh issue create *)" "Bash(gh issue edit *)" "Bash(gh issue close *)" "Bash(gh issue comment *)" \
   ) > "$LOG" 2>&1
   code=$?
+  rm -f "$RUN/lock/session"
   [ $code -eq 0 ] || { last_words "$LOG"; stop_with "$ITEM: Claude ended with an error ($code). Usage limit or network? Log: $LOG"; }
   [ -s "$RESULT" ] || { last_words "$LOG"; stop_with "$ITEM: no result was written. Log: $LOG"; }
 
