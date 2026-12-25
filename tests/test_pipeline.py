@@ -214,6 +214,13 @@ class PipelineTest(unittest.TestCase):
         self.run_pipeline('run', GH_FAILS='2')
         self.assertIn('button is gone', '\n'.join(self.lines('prompt-hunt-1')))
 
+    def test_a_run_does_not_end_well_while_a_failure_is_open(self):
+        self.queue('1', '2', '3', '4')
+        self.assertEqual(self.run_pipeline('run', '2', FAKE='1:build:risky 2:build:nocode', GH_FAILS='1'), 1)
+        self.assertEqual(self.run_pipeline('run', '1', FAKE='3:build:nocode', GH_FAILS='1'), 1)
+        self.assertIn('not repaired yet', self.out)
+        self.assertEqual(self.run_pipeline('run', GH_FAILS='1'), 0, self.out)
+
 
 if __name__ == '__main__':
     unittest.main()

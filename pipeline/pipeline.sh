@@ -64,7 +64,7 @@ case "${1:-help}" in
       elif [ -f "$RUN/start-of-$i" ]; then echo "  unfinished  $i"
       else echo "  -           $i"; fi
     done
-    [ -e "$RUN/must-test" ] && echo "Tests failed on GitHub, next run repairs it first"
+    [ -e "$RUN/must-test" ] && echo "Tests failed on GitHub. The bug hunt of the next ticket repairs it, or a new one when no ticket is left"
     [ -s "$RUN/untested.txt" ] && echo "Built, tests wait for the next ones: $(tr '\n' ' ' < "$RUN/untested.txt")"
     [ -s "$RUN/testing" ] && echo "Tests run on GitHub: up to $(cut -d' ' -f1 "$RUN/testing")"
     echo "Last in the journal:"; grep '^- ' "$RUN/JOURNAL.md" | tail -3
@@ -333,3 +333,5 @@ if [ -s "$RUN/untested.txt" ]; then
   say "Every test on GitHub, for $(tr '\n' ' ' < "$RUN/untested.txt")"
   start_tests "$LOG"; settle_tests "$LOG" || stop_with "$ITEM: its tests failed. The next run repairs it. Log: $LOG"
 fi
+ITEM=
+[ ! -e "$RUN/must-test" ] || stop_with "tests that failed on GitHub are not repaired yet. The next run goes on with it"

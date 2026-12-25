@@ -122,7 +122,8 @@ Look for "Please confirm" in the results: there Claude had to choose a rule that
 | --- | --- |
 | `is blocked` | Read the named result file. Mostly a decision or a permission is missing. Change the ticket, then `run` |
 | `**search problem**` in the journal | The search works without vectors, or with the last index. The line says why. Building goes on, but repair it before the next run |
-| `its tests failed` | The last tests of a run failed. The next `run` repairs it first |
+| `its tests failed` | The last tests of a run failed. The next `run` repairs it, in the bug hunt of the next ticket, or in a new one when no ticket is left |
+| `are not repaired yet` | The same, and the last tickets changed no code. `run` again |
 | `refused twice` | The tests or the code check failed two times. The journal names the reasons |
 | `GitHub did not start the tests` | Check the Actions tab, your free minutes, and that the workflow is on the `BASE` branch with `test-run/**` |
 | `Claude ended with an error` | Usage limit or network. Wait, then `run` |
