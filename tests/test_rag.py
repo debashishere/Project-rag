@@ -312,7 +312,7 @@ class RagTest(unittest.TestCase):
         self.with_vectors(FAKE.replace('import http.server,', 'import signal, time, http.server,').replace("(here / 'pid')", "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n(here / 'pid')")
                           .replace('socketserver.UnixStreamServer', 'time.sleep(30)\nsocketserver.UnixStreamServer'))
         with contextlib.redirect_stderr(io.StringIO()) as errors:
-            rag.index(self.project, 1)
+            rag.index(self.project, 4)  # Long enough for the fake model to start on a busy computer
         self.assertIn('too slow', errors.getvalue())
         time.sleep(0.2)
         with self.assertRaises(ProcessLookupError):

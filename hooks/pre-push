@@ -1,12 +1,25 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Nothing is pushed while a test fails. Switch it on once for each clone: git config core.hooksPath hooks
 cd "$(git rev-parse --show-toplevel)" || exit 1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 logs=$(mktemp -d) || exit 1 # Another push may run at the same time
 trap 'rm -rf "$logs"' EXIT
 pids=()
-for part in test_rag test_bench test_pipeline; do python3 -m unittest "tests.$part" > "$logs/$part.log" 2>&1 & pids+=($!); done
+part() { python3 -m unittest "${@:2}" > "$logs/$1.log" 2>&1 & pids+=($!); }
+part rag tests.test_rag
+part bench tests.test_bench
+# The slowest file in four parts, each with every fourth test
+names=$(python3 -c '
+import unittest
+def flat(suite):
+    for test in suite: yield from flat(test) if isinstance(test, unittest.TestSuite) else [test.id()]
+print(*flat(unittest.defaultTestLoader.loadTestsFromName("tests.test_pipeline")), sep="\n")') && [ -n "$names" ] || { echo "The tests could not be listed"; exit 1; }
+for n in 0 1 2 3; do
+  some=$(echo "$names" | awk "NR % 4 == $n")
+  [ -z "$some" ] || part "pipeline-$n" $some
+done
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+grep -h '^Ran ' "$logs"/*.log | awk '{n += $2} END {print n " tests ran"}'
 [ $failed = 0 ] || { grep -hE '^(FAIL|ERROR|AssertionError)' "$logs"/*.log | cut -c1-300; echo "Tests failed, so nothing was pushed."; }
 exit $failed
