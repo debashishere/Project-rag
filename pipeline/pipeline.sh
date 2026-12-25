@@ -54,7 +54,8 @@ say() { echo "[$(date +%H:%M)] $*"; }
 ITEM=
 is_test_group() { case $1 in TESTS*) return 0 ;; *) return 1 ;; esac; }
 name() { is_test_group "$1" && echo "$1" || echo "#$1"; }
-branch_for() { is_test_group "$1" && echo "test/group-${1#TESTS-}" || echo "$BRANCHES$1"; }
+# Test groups are named like tickets: a branch "test/..." is impossible where a branch "test" exists
+branch_for() { is_test_group "$1" && echo "${BRANCHES}tests-${1#TESTS-}" || echo "$BRANCHES$1"; }
 journal() { echo "- $(date '+%d %b %Y %H:%M') | $(name "$ITEM") | $*" >> "$RUN/JOURNAL.md"; }
 stop_with() { [ -n "$ITEM" ] && journal "**not finished**: $(echo "$*" | sed "s/^$ITEM:* *//")"; ITEM=; say "STOPPED: $*"; exit 1; }
 add_result() { sed 1d "$RESULT" | sed '/^[[:space:]]*$/d; s/^[-* ]*/  - /' >> "$RUN/JOURNAL.md"; }

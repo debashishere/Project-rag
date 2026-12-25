@@ -29,7 +29,7 @@ It is not for tickets that still need a decision, a design talk or a login that 
 
 So "done" in the list can mean "built, tests still running". `pipeline.sh status` shows it, and a run never ends before the last tests have answered.
 
-Every ticket gets its own branch `feat/ticket-<number>` (`test/group-<suffix>` for `TESTS-*` items), on top of the one before. If `BASE` moves ahead, new branches merge `BASE` so updated skills and workflows stay available; nothing is merged back into `BASE`, and only `test-run/...` branches are pushed. You decide what goes into your main branch.
+Every ticket gets its own branch `feat/ticket-<number>` (`feat/ticket-tests-<suffix>` for `TESTS-*` items), on top of the one before. If `BASE` moves ahead, new branches merge `BASE` so updated skills and workflows stay available; nothing is merged back into `BASE`, and only `test-run/...` branches are pushed. You decide what goes into your main branch.
 
 ## What you need
 

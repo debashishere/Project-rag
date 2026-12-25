@@ -97,6 +97,12 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('before #2', '\n'.join(self.lines('prompt-hunt-2')))
         self.assertEqual(self.done(), ['1', '2', '3'])
 
+    def test_an_old_branch_named_test_does_not_stop_a_test_group(self):
+        self.sh('git branch test')
+        self.queue('1', 'TESTS-1')
+        self.assertEqual(self.run_pipeline(), 0, self.out)
+        self.assertIn('TESTS-1', self.done())
+
     def test_a_failure_of_the_last_tests_is_told_and_repaired_later(self):
         self.queue('1', '2', '3')
         self.assertEqual(self.run_pipeline('run', '2', FAKE='1:build:risky 2:build:nocode', GH_FAILS='1'), 1)
