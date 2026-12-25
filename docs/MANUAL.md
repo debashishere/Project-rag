@@ -66,6 +66,8 @@ This makes the folder `.pipeline` (private, git ignores it) and puts the two ski
 
 Write into `.pipeline/rules.md` what Claude must know: how to start test services, what it must never touch. In `.claude/skills/solid-code/SKILL.md`, fill in the table "Owners" when you can.
 
+**Small contexts.** Printed code fills most of a session's context. So a session starts without your own plugins, skills and MCP servers, and it cannot print more than 250 lines of a code file at once: it gets the outline with line numbers instead (`pipeline/read_guard.py`). If your tickets need a plugin or an MCP server, set `SESSION_FLAGS=()` in `.pipeline/config.sh`.
+
 Optional overrides in `.pipeline/config.sh` or environment variables: `BRANCHES` (branch prefix, default `feat/ticket-`), `NOTES` (folder for `TICKETS.md`, default `.pipeline`), `RAG_SETTINGS` (default `.pipeline/rag.json`), `PACK_TOKENS` (default `8000`), `PIPELINE_DIR` (settings folder, default `.pipeline`), `RAG` (path to `rag.py`, or `off`), and `CLAUDE_BIN` (Claude CLI binary). To customize session prompts for one project, place `ticket.md`, `hunt.md`, or `tests.md` in `.pipeline/`.
 
 **Step 3. Let GitHub run the tests.** Copy `KIT/pipeline/tests-workflow.example.yml` to `.github/workflows/tests.yml` and change the commands to yours. If you already have a workflow, add the `push` part for `test-run/**` and the step that uploads the report. Then commit the workflow and the skills on your `BASE` branch.

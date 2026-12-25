@@ -37,10 +37,14 @@ fi
 # The settings, see template/config.sh
 BASE=main BUILD=$MAIN-build INSTALL= CHECKS=() LINT_COUNT= CODE_PATHS=(.) TEST_FILES='(^|/)(tests?|__tests__|e2e|spec)/|\.(test|spec)\.|(^|/)test_'
 RISKY= BUNDLE=3 WORKFLOW=Tests
+# Each session starts small: without the own plugins, skills and MCP servers of the user. They would be read again at every step
+SESSION_FLAGS=(--setting-sources project,local --strict-mcp-config)
 BRANCHES=${BRANCHES:-feat/ticket-} NOTES=${NOTES:-$RUN} RAG_SETTINGS=${RAG_SETTINGS:-$RUN/rag.json} PACK_TOKENS=${PACK_TOKENS:-8000}
 . "$RUN/config.sh" || { echo "$RUN/config.sh has an error"; exit 2; }
 export TEST_FILES WORKFLOW
 CLAUDE=${CLAUDE_BIN:-claude}
+# Long code files are not printed whole, see read_guard.py
+GUARD=$(python3 -c 'import json, shlex, sys; print(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash|Read", "hooks": [{"type": "command", "command": "python3 " + shlex.quote(sys.argv[1])}]}]}}))' "$KIT/read_guard.py")
 mkdir -p "$RUN/logs" "$RUN/results" "$RUN/to-post"
 touch "$RUN/done.txt" "$RUN/untested.txt" "$NOTES/TICKETS.md"
 
@@ -173,6 +177,7 @@ To find where something is done, ask in a short sentence before you use grep: \`
   (bash -c 'echo $PPID' > "$RUN/lock/session" # This subshell lives as long as its Claude, also when the script is killed
     cd "$BUILD" && printf '%s\n\n%s\n' "$prompt" "$extra" | "$CLAUDE" -p --name "$what $ITEM" --output-format stream-json --verbose \
     --permission-mode auto --permission-prompts none --add-dir "$NOTES" \
+    ${SESSION_FLAGS[@]+"${SESSION_FLAGS[@]}"} --settings "$GUARD" \
     --disallowedTools "Bash(git push *)" "Bash(git merge *)" "Bash(gh pr *)" "Bash(gh issue create *)" "Bash(gh issue edit *)" "Bash(gh issue close *)" "Bash(gh issue comment *)" \
   ) > "$LOG" 2>&1
   code=$?

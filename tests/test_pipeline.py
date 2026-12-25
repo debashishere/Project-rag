@@ -115,6 +115,34 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('button is gone', '\n'.join(self.lines('prompt-hunt-1')))
         self.assertEqual(self.done(), ['1', '2'])
 
+    def test_a_session_starts_small_and_with_the_guard(self):
+        claude = self.t / 'bin/claude'
+        claude.write_text(claude.read_text().replace('\n', '\nprintf "%s\\n" "$@" >> "$T/flags"\n', 1))
+        self.queue('1', '2')
+        self.assertEqual(self.run_pipeline('run', '1'), 0, self.out)
+        flags = self.lines('flags')
+        self.assertIn('--strict-mcp-config', flags)
+        hook = json.loads(flags[flags.index('--settings') + 1])['hooks']['PreToolUse'][0]['hooks'][0]['command']
+        long = self.t / 'long.ts'
+        long.write_text('export function award() {\n' + '  x();\n' * 300 + '}\n')
+        (self.t / 'short.ts').write_text('x();\n' * 20)
+        def ask(command, tool='Bash'):
+            data = {'file_path': command} if tool == 'Read' else {'command': command}
+            done = subprocess.run(['bash', '-c', hook], input=json.dumps({'tool_name': tool, 'tool_input': data, 'cwd': str(self.t)}), capture_output=True, text=True)
+            return done.returncode, done.stderr
+        for command in ('cat long.ts', 'cd / && cat ' + str(long), 'cat short.ts long.ts', "sed -n '1,300p' long.ts"):
+            code, told = ask(command)
+            self.assertEqual(code, 2, command)
+            self.assertIn('1: export function award()', told)
+        self.assertEqual(ask(str(long), 'Read')[0], 2)
+        for command in ('cat short.ts', "sed -n '1,40p' long.ts", 'cat long.ts | head -5', 'cat long.ts > copy.ts', 'cat gone.ts', "cat 'broken"):
+            self.assertEqual(ask(command), (0, ''), command)
+        self.assertEqual(subprocess.run(['bash', '-c', hook], input='no json', capture_output=True, text=True).returncode, 0)
+        (self.main / '.pipeline/config.sh').write_text((self.main / '.pipeline/config.sh').read_text() + 'SESSION_FLAGS=()\n')
+        (self.t / 'flags').unlink()
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)
+        self.assertNotIn('--strict-mcp-config', self.lines('flags'))
+
     def test_a_search_that_works_badly_is_in_the_journal(self):
         settings = self.main / '.pipeline/rag.json'
         data = json.loads(settings.read_text())
