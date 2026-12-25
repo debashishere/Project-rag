@@ -275,6 +275,21 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(self.run_pipeline('run'), 0, self.out)
                 self.assertEqual(self.lines('calls').count('test run'), 2)
 
+    def test_settings_from_the_environment_count(self):
+        self.queue('1')
+        notes = self.t / 'notes'
+        notes.mkdir()
+        self.assertEqual(self.run_pipeline('run', BRANCHES='own/t-', NOTES=str(notes), PACK_TOKENS='1', RAG_SETTINGS='/nowhere.json'), 0, self.out)
+        self.assertIn('own/t-1', self.sh('git branch'))
+        self.assertTrue((notes / 'TICKETS.md').exists())
+        self.assertIn('No settings at /nowhere.json', (self.main / '.pipeline/JOURNAL.md').read_text())
+
+    def test_a_project_folder_with_special_letters(self):
+        self.main = self.main.rename(self.t / 'R&D|shop')
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)
+        self.assertIn(f'Work only in {self.main}-build,', '\n'.join(self.lines('prompt-build-1')))
+
 
 if __name__ == '__main__':
     unittest.main()

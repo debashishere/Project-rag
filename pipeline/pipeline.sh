@@ -36,7 +36,8 @@ fi
 
 # The settings, see template/config.sh
 BASE=main BUILD=$MAIN-build INSTALL= CHECKS=() LINT_COUNT= CODE_PATHS=(.) TEST_FILES='(^|/)(tests?|__tests__|e2e|spec)/|\.(test|spec)\.|(^|/)test_'
-RISKY= BUNDLE=3 BRANCHES=feat/ticket- WORKFLOW=Tests NOTES=$RUN RAG_SETTINGS=$RUN/rag.json PACK_TOKENS=8000
+RISKY= BUNDLE=3 WORKFLOW=Tests
+BRANCHES=${BRANCHES:-feat/ticket-} NOTES=${NOTES:-$RUN} RAG_SETTINGS=${RAG_SETTINGS:-$RUN/rag.json} PACK_TOKENS=${PACK_TOKENS:-8000}
 . "$RUN/config.sh" || { echo "$RUN/config.sh has an error"; exit 2; }
 export TEST_FILES WORKFLOW
 CLAUDE=${CLAUDE_BIN:-claude}
@@ -151,7 +152,8 @@ session() {
   if [ "$what" != build ] && [ -s "$RUN/must-test" ] && ! cmp -s "$RUN/must-test" "$RUN/gate-$ITEM"; then
     extra="$extra An earlier test run failed. Fix the causes in the code, not the checks. What failed: $(cat "$RUN/must-test")"
   fi
-  prompt=$(sed -e "s|@NAME@|$(name "$ITEM")|g" -e "s|@ITEM@|$ITEM|g" -e "s|@BUILD@|$BUILD|g" -e "s|@BRANCH@|$BRANCH|g" -e "s|@NOTES@|$NOTES|g" -e "s|@RUN@|$RUN|g" -e "s|@RESULT@|$RESULT|g" -e "s|@GROUP@|$GROUP|g" -e "s|@START@|$START|g" "$([ -f "$RUN/$template" ] && echo "$RUN/$template" || echo "$KIT/prompts/$template")")
+  as_is() { printf %s "$1" | sed 's/[&|\\]/\\&/g'; } # A folder like R&D means something to sed
+  prompt=$(sed -e "s|@NAME@|$(name "$ITEM")|g" -e "s|@ITEM@|$ITEM|g" -e "s|@BUILD@|$(as_is "$BUILD")|g" -e "s|@BRANCH@|$(as_is "$BRANCH")|g" -e "s|@NOTES@|$(as_is "$NOTES")|g" -e "s|@RUN@|$(as_is "$RUN")|g" -e "s|@RESULT@|$(as_is "$RESULT")|g" -e "s|@GROUP@|$GROUP|g" -e "s|@START@|$START|g" "$([ -f "$RUN/$template" ] && echo "$RUN/$template" || echo "$KIT/prompts/$template")")
   [ -s "$RUN/rules.md" ] && prompt="$prompt
 
 Rules of this project. They come before the instructions above:
