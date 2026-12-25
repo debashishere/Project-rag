@@ -100,7 +100,7 @@ class PipelineTest(unittest.TestCase):
     def test_an_old_branch_named_test_does_not_stop_a_test_group(self):
         self.sh('git branch test')
         self.queue('1', 'TESTS-1')
-        self.assertEqual(self.run_pipeline(), 0, self.out)
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)
         self.assertIn('TESTS-1', self.done())
 
     def test_a_failure_of_the_last_tests_is_told_and_repaired_later(self):
