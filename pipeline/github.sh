@@ -40,6 +40,12 @@ REPORTS=$(mktemp -d)
 gh run download "$ID" --dir "$REPORTS" >> "$LOG" 2>&1
 gh run view "$ID" --log-failed 2>/dev/null | cut -f3- | sed $'s/\x1b\\[[0-9;]*m//g' | cut -c1-300 | tail -150 > "$REPORTS/end"
 FAILED=$(python3 "$RUN/report.py" "$REPORTS" "$LOG")
+# No test failed, GitHub only could not download something: the failed jobs run once more, and nobody repairs what is not broken
+NETWORK='failed to do request|TLS handshake timeout|i/o timeout|connection reset|Could not resolve host|toomanyrequests|Temporary failure in name resolution|502 Bad Gateway|503 Service'
+if [ -z "$FAILED" ] && grep -qiE "$NETWORK" "$REPORTS/end" && [ "$(gh run view "$ID" --json attempt --jq .attempt 2>>"$LOG")" = 1 ] && gh run rerun "$ID" --failed >> "$LOG" 2>&1; then
+  echo "A download failed on GitHub. The failed jobs run once more" >> "$LOG"
+  rm -rf "$REPORTS"; sleep "${GITHUB_WAIT:-15}"; exec "$RUN/github.sh" "$@"
+fi
 # For example an error outside of every test, or a report in another format
 [ -n "$FAILED" ] || FAILED="No report names a failed test. The end of the output on GitHub: $(grep '[^[:space:]]' "$REPORTS/end" | tail -40)"
 echo "$FAILED"

@@ -30,11 +30,12 @@ case "$1 $2" in
   "issue view") echo "Ticket $3 about the page" ;;
   "run list") [ -n "${GH_OFF:-}" ] || ! git ls-remote --exit-code origin "refs/heads/$4" | grep -q "$6" || echo 7 ;;
   "run view") case "$*" in
-      *--log-failed*) printf 'tests\tRun\t%s\n' "Unhandled Errors" "TypeError: boom" ;;
+      *attempt*) [ -e "$T/rerun" ] && echo 2 || echo 1 ;;
+      *--log-failed*) [ -z "${GH_NETWORK:-}" ] || printf 'tests\tRun\t%s\n' "docker: failed to do request: Get https://example.test"; printf 'tests\tRun\t%s\n' "Unhandled Errors" "TypeError: boom" ;;
       *status,conclusion*) [ -n "${GH_CANCELLED:-}" ] && [ ! -e "$T/rerun" ] && { [ -e "$T/looked" ] && echo "completed cancelled" || echo "in_progress "; touch "$T/looked"; exit; }; echo "test run" >> "$T/calls"; [ "$(grep -c 'test run' "$T/calls")" -le "${GH_FAILS:-0}" ] && echo "completed failure" || echo "completed success" ;;
       *) echo "Failed job: tests" ;; esac ;;
-  "run rerun") touch "$T/rerun" ;;
-  "run download") [ -n "${GH_GREEN_REPORT:-}" ] && { echo '{"success":false,"testResults":[{"name":"a","status":"passed","assertionResults":[]}]}' > "$5/report.json"; exit; }
+  "run rerun") touch "$T/rerun"; echo "$*" >> "$T/reruns" ;;
+  "run download") [ -z "${GH_NETWORK:-}" ] || exit 1; [ -n "${GH_GREEN_REPORT:-}" ] && { echo '{"success":false,"testResults":[{"name":"a","status":"passed","assertionResults":[]}]}' > "$5/report.json"; exit; }
     echo '<testsuite><testcase classname="page" name="opens"><failure message="button is gone"/></testcase></testsuite>' > "$5/report.xml" ;;
 esac
 '''
@@ -114,6 +115,18 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'test run', 'hunt 1', 'test run'])
         self.assertIn('button is gone', '\n'.join(self.lines('prompt-hunt-1')))
         self.assertEqual(self.done(), ['1', '2'])
+
+    def test_a_failed_download_on_github_runs_once_more_and_is_not_repaired(self):
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run', GH_FAILS='1', GH_NETWORK='1'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'test run', 'test run'])
+        self.assertEqual(self.lines('reruns'), ['run rerun 7 --failed'])
+
+    def test_a_download_that_fails_twice_is_told(self):
+        self.queue('1')
+        self.run_pipeline('run', GH_FAILS='9', GH_NETWORK='1')
+        self.assertEqual(self.lines('reruns'), ['run rerun 7 --failed'])
+        self.assertIn('failed to do request', self.out)
 
     def test_a_session_starts_small_and_with_the_guard(self):
         claude = self.t / 'bin/claude'
