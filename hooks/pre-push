@@ -1,0 +1,10 @@
+#!/bin/bash
+# Nothing is pushed while a test fails. Switch it on once for each clone: git config core.hooksPath hooks
+cd "$(git rev-parse --show-toplevel)" || exit 1
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+pids=()
+for part in test_rag test_bench test_pipeline; do python3 -m unittest "tests.$part" > "${TMPDIR:-/tmp}/kit-$part.log" 2>&1 & pids+=($!); done
+failed=0
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+[ $failed = 0 ] || { grep -hE '^(FAIL|ERROR|AssertionError)' "${TMPDIR:-/tmp}"/kit-test_*.log | cut -c1-300; echo "Tests failed, so nothing was pushed."; }
+exit $failed

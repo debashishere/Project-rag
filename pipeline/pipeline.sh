@@ -117,9 +117,11 @@ make_pack() {
   [ -n "$changed_from" ] && changed=(--changed "app:$changed_from")
   # When it fails, the ticket is built without it
   ( if is_test_group "$ITEM"; then git -C "$BUILD" log -30 --format=%B; else cd "$BUILD" && gh issue view "$ITEM" --json title,body --jq '.title + "\n" + .body'; fi > "$PACK.task" &&
-    RAG_CONFIG=$RAG_SETTINGS "$RAG" index >> "$LOG.rag" &&
+    { RAG_CONFIG=$RAG_SETTINGS "$RAG" index >> "$LOG.rag" || true; } && # Without a new index, the last one is still good
     RAG_CONFIG=$RAG_SETTINGS "$RAG" pack "$PACK.task" --budget "$PACK_TOKENS" ${changed[@]+"${changed[@]}"} > "$PACK" ) 2>> "$LOG.rag" || rm -f "$PACK"
   rm -f "$PACK.task"
+  # A search that works badly is easy to miss, so it goes into the journal
+  grep '^rag:' "$LOG.rag" | cut -c1-400 | while read -r line; do journal "**search problem**: $line"; done
   [ -s "$PACK" ]
 }
 

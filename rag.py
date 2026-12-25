@@ -353,15 +353,24 @@ def index_history(db, source, folder):
         db.execute('INSERT INTO history (rowid, body) VALUES (?, ?)', (row, ' '.join(words(re.sub(r'(?m)^[\w-]+-by:.*', '', message)))))
 
 
-def index(project, seconds=None):
+MANY_NEW = 1000  # Fewer new files than this are never strange
+
+
+def most_new(added):
+    (source, folder), _ = added.most_common(1)[0]
+    return f'"{folder}" of the source "{source}"'
+
+
+def index(project, seconds=None, grow=False):
     for source in project.sources:
         project.folder(source)  # A wrong path must not empty the index
-    count = Counter()
+    count, added = Counter(), Counter()
     with contextlib.closing(connect(project, must_exist=False)) as db:
         with db:  # All of it or nothing
             for source in project.sources:
                 index_history(db, source['name'], project.folder(source))
             known = {(s, p): (i, h) for i, s, p, h in db.execute('SELECT id, source, path, hash FROM files')}
+            before = len(known)
             for source in project.sources:
                 for path, full in project.files(source):
                     try:
@@ -384,12 +393,17 @@ def index(project, seconds=None):
                     if old:
                         forget(db, old[0])
                     count['changed' if old else 'new'] += 1
+                    if not old:
+                        added[source['name'], path.split('/')[0]] += 1
                     file = db.execute('INSERT INTO files (source, path, hash) VALUES (?, ?, ?)', (source['name'], path, digest)).lastrowid
                     for first, last, title, body in pieces(path, text):
                         piece = db.execute('INSERT INTO pieces (file, first, last, kind, title, body) VALUES (?, ?, ?, ?, ?, ?)',
                                            (file, first, last, kind_of(path), title, body)).lastrowid
                         db.execute('INSERT INTO search (rowid, path, title, body) VALUES (?, ?, ?, ?)',
                                    (piece, ' '.join(words(path)), ' '.join(words(title)), ' '.join(words(body))))
+            if before and count['new'] > max(before, MANY_NEW) and not grow:  # Usually copies of the project, which hide the real files
+                raise Problem(f'{count["new"]} new files, but only {before} were known. The index stays as it was. Most are in '
+                              f'{most_new(added)}. Add that to "skip", or run "rag index --grow" if they belong there')
             for file, _ in known.values():
                 forget(db, file)
                 count['removed'] += 1
@@ -677,6 +691,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('init', help='write first settings for this folder')
     p = commands.add_parser('index', help='read the project; later only what changed')
+    p.add_argument('--grow', action='store_true', help='accept that the project has many more files than before')
     p.add_argument('--wait', action='store_true', help='make all vectors now, however long it takes')
     p = commands.add_parser('search', help='find pieces')
     p.add_argument('text', nargs='+')
@@ -703,7 +718,7 @@ def main():
 
     project = Project(args.config)
     if args.command == 'index':
-        count = index(project, 24 * 3600 if args.wait else None)
+        count = index(project, 24 * 3600 if args.wait else None, args.grow)
         print(', '.join(f'{n} {what}' for what, n in count.items()) or 'No files found. Check "sources"')
         return
     with Index(project) as found:

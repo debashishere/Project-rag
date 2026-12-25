@@ -236,6 +236,18 @@ class RagTest(unittest.TestCase):
             with rag.Index(self.project) as idx:
                 self.assertEqual(rag.pack(idx, task, 3000), plain)
 
+    def test_copies_of_the_project_do_not_flood_the_index(self):
+        rag.index(self.project)
+        for n in range(30):
+            self.write(f'review/copy{n}/lotClaims.ts', f'export const takenLots = {n};\n')
+        before = rag.MANY_NEW
+        rag.MANY_NEW = 10
+        self.addCleanup(setattr, rag, 'MANY_NEW', before)
+        with self.assertRaisesRegex(rag.Problem, '"review" of the source "app"'):
+            rag.index(self.project)
+        self.assertEqual(self.found('takenLots'), ['src/lotClaims.ts', 'src/run.ts'])  # The last good index still works
+        self.assertEqual(rag.index(self.project, grow=True)['new'], 30)
+
     def test_odd_input_is_no_crash(self):
         rag.index(self.project)
         with rag.Index(self.project) as idx:

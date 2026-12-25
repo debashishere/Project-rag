@@ -1,5 +1,5 @@
 """Runs the real scripts on an invented project, with a stand-in for Claude and for GitHub."""
-import os, subprocess, tempfile, unittest
+import json, os, subprocess, tempfile, unittest
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parent.parent / 'pipeline'
@@ -111,6 +111,15 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'test run', 'hunt 1', 'test run'])
         self.assertIn('button is gone', '\n'.join(self.lines('prompt-hunt-1')))
         self.assertEqual(self.done(), ['1', '2'])
+
+    def test_a_search_that_works_badly_is_in_the_journal(self):
+        settings = self.main / '.pipeline/rag.json'
+        data = json.loads(settings.read_text())
+        data['vectors'] = {'server': '/nowhere/server', 'model': '/nowhere/model'}
+        settings.write_text(json.dumps(data))
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)
+        self.assertIn('**search problem**: rag: vectors: /nowhere/server does not exist', (self.main / '.pipeline/JOURNAL.md').read_text())
 
     def test_waiting_tickets_are_tested_when_the_last_one_has_no_code(self):
         self.queue('1', '2')
