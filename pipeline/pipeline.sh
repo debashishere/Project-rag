@@ -113,7 +113,8 @@ make_pack() {
   local changed_from=${1:-}
   PACK=$RUN/packs/$(basename "$RESULT" .txt).md
   mkdir -p "$RUN/packs"; rm -f "$PACK"
-  [ -x "$RAG" ] || return 1
+  [ "$RAG" != off ] || return 1
+  [ -x "$RAG" ] || { journal "**search problem**: no context pack, because $RAG cannot be started"; return 1; }
   local changed=()
   [ -n "$changed_from" ] && changed=(--changed "app:$changed_from")
   # When it fails, the ticket is built without it
@@ -123,7 +124,7 @@ make_pack() {
   rm -f "$PACK.task"
   # A search that works badly is easy to miss, so it goes into the journal
   grep '^rag:' "$LOG.rag" | cut -c1-400 | while read -r line; do journal "**search problem**: $line"; done
-  [ -s "$PACK" ]
+  [ -s "$PACK" ] || { journal "**search problem**: no context pack for this session. Log: $LOG.rag"; return 1; }
 }
 
 # What a session used, to see whether the script gets better

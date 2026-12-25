@@ -290,6 +290,17 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.run_pipeline('run'), 0, self.out)
         self.assertIn(f'Work only in {self.main}-build,', '\n'.join(self.lines('prompt-build-1')))
 
+    def test_a_session_without_a_pack_is_in_the_journal(self):
+        crash = self.t / 'rag.py'
+        crash.write_text('#!/bin/sh\necho Traceback >&2\nexit 1\n')
+        crash.chmod(0o755)
+        for rag, told in ((str(crash), True), ('/nowhere/rag.py', True), ('off', False)):
+            with self.subTest(rag):
+                self.setUp()
+                self.queue('1')
+                self.assertEqual(self.run_pipeline('run', RAG=rag), 0, self.out)
+                self.assertEqual('**search problem**: no context pack' in (self.main / '.pipeline/JOURNAL.md').read_text(), told)
+
 
 if __name__ == '__main__':
     unittest.main()
