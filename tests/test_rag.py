@@ -70,6 +70,8 @@ class RagTest(unittest.TestCase):
         rag.index(self.project)
         self.assertEqual(self.found('zebra'), ['src/env.ts'])
         self.write('src/env.ts', 'const zebra = "AKIA' + 'A' * 16 + '";')  # A key is added later
+        self.write('src/new.ts', 'const zebra = "sk-pro' + 'j-' + 'a' * 24 + '";')
+        self.write('src/token.ts', 'const zebra = "github_pa' + 't_' + 'a' * 24 + '";')
         self.write('.env.md', 'zebra')
         self.write('old/a.md', 'zebra')
         self.write('node_modules/a.js', 'zebra')

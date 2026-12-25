@@ -254,6 +254,8 @@ class PipelineTest(unittest.TestCase):
 
     def test_finds_tests_that_were_switched_off_or_moved_away_anywhere(self):
         for commands, reason in (('mkdir -p tests; echo "it.skip(1)" >> tests/a.test.js', 'Tests switched off'),
+                                 ('echo "sk-pro""j-aaaaaaaaaaaaaaaaaaaaaaaa" >> src/key.js', 'looks like a real key'),
+                                 ('echo "github_pa""t_aaaaaaaaaaaaaaaaaaaaaaaa" >> src/key.js', 'looks like a real key'),
                                  ('[ ! -e tests/zähler.js ] || git rm -q tests/zähler.js', 'Test files were deleted'),
                                  ('[ ! -e tests/zähler.js ] || git mv tests/zähler.js src/old.js', 'Test files were deleted')):
             with self.subTest(commands):

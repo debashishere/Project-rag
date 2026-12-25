@@ -23,7 +23,7 @@ found=$(added ${CODE[@]+"${CODE[@]}"} | grep -nE 'console\.(log|debug)\(|\bdebug
 [ -z "$found" ] || no "Left-over or switched-off checks in the code: $(echo "$found" | head -3 | cut -c1-140 | tr '\n' ';')"
 found=$(added ${TESTS[@]+"${TESTS[@]}"} | grep -nE '\b(describe|it|test)\.(only|skip|todo)\(|\bx(it|describe)\(|pytest\.mark\.(skip|xfail)|@unittest\.skip|\bt\.Skip\(')
 [ -z "$found" ] || no "Tests switched off: $(echo "$found" | head -3 | cut -c1-140 | tr '\n' ';')"
-found=$(added . | grep -cE 'AIza[0-9A-Za-z_-]{30}|sk_live_|AKIA[0-9A-Z]{16}|gh[pousr]_[0-9A-Za-z]{20}|-----BEGIN [A-Z ]*PRIVATE')
+found=$(added . | grep -cE 'AIza[0-9A-Za-z_-]{30}|sk_live_|AKIA[0-9A-Z]{16}|gh[pousr]_[0-9A-Za-z]{20}|github_pat_[0-9A-Za-z_]{20}|sk-(ant|proj)-[0-9A-Za-z_-]{20}|xox[bpas]-[0-9A-Za-z-]{10}|-----BEGIN [A-Z ]*PRIVATE')
 [ "$found" = 0 ] || no "Something that looks like a real key was committed"
 # Also when it was renamed to something that is no test
 found=$(git -c core.quotePath=false diff --name-status --diff-filter=DR "$START"..HEAD | while IFS=$'\t' read -r _ old new; do is_test "$old" && ! is_test "$new" && echo "$old"; done)

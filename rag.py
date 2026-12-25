@@ -11,7 +11,7 @@ TEXT = {'.md', '.mdx', '.txt', '.rst', '.yml', '.yaml', '.toml', '.html'}
 SKIP_DIRS = {'node_modules', '.git', 'dist', 'build', 'coverage', 'venv', '.venv', '__pycache__', '.next', 'target', 'vendor'}
 # Never read, whatever the settings say
 PRIVATE = ['.env', '.env.*', '*.env', '*.pem', '*.key', '*.p12', '*.pfx', 'id_rsa*', 'id_ed25519*', '*credential*', '*secret*.json', '.npmrc', '.netrc']
-KEYS = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\bAIza[\w-]{35}\b|\bgh[pousr]_\w{30,}|\bsk_live_\w{10,}|\bsk-ant-[\w-]{20,}|\bxox[bpas]-[\w-]{10,}')
+KEYS = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\bAIza[\w-]{35}\b|\bgh[pousr]_\w{30,}|\bsk_live_\w{10,}|\bgithub_pat_\w{20,}|\bsk-(?:ant|proj)-[\w-]{20,}|\bxox[bpas]-[\w-]{10,}')
 MAX_FILE = 400_000
 MAX_LINES = 90
 STOP = set('a an and are as at be been but by can do does for from get has have if in into is it its no not of on one only or our out so that the their them then there these they this to was we what when where which who will with you your must should also each every more than after before still same new now all any may use used uses using see'.split())
