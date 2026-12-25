@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Finds the pieces of a project that matter for one task, so an AI reads less. See README.md."""
-import argparse, contextlib, fnmatch, hashlib, http.client, json, math, operator, os, re, socket, sqlite3, subprocess, sys, tempfile, time
+import argparse, contextlib, fnmatch, hashlib, http.client, json, math, operator, os, re, signal, socket, sqlite3, subprocess, sys, tempfile, time
 from array import array
 from collections import Counter
 from pathlib import Path
@@ -170,7 +170,7 @@ class Model:
         command = [self.server, '-m', self.model, '--host', self.socket, '--offline', '--embedding', '-np', '4', '-c', '8192', '-b', '2048', '-ub', '2048']
         if self.settings.get('pooling'):
             command += ['--pooling', self.settings['pooling']]
-        self.process = subprocess.Popen(['/bin/sh', '-c', self.SHELL, 'sh', *map(str, command)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.process = subprocess.Popen(['/bin/sh', '-c', self.SHELL, 'sh', *map(str, command)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         try:
             while self.ask('GET', '/health')[0] != 200:
                 if self.process.poll() is not None:
@@ -186,7 +186,8 @@ class Model:
         try:
             self.process.wait(5)
         except subprocess.TimeoutExpired:
-            self.process.kill()
+            os.killpg(self.process.pid, signal.SIGKILL)  # The shell and the server
+            self.process.wait()
         self.dir.cleanup()
 
     def ask(self, method, path, data=None):

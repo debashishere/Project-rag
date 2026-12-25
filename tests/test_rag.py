@@ -1,4 +1,4 @@
-import contextlib, io, json, os, sqlite3, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, sqlite3, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 os.environ['RAG_HOME'] = tempfile.mkdtemp()
@@ -305,6 +305,16 @@ class RagTest(unittest.TestCase):
         run = subprocess.run([sys.executable, Path(rag.__file__), '--config', self.dir / 'rag.json', 'pack', '-', '--changed', 'app:HEAD'], input='x', capture_output=True, text=True)
         self.assertIn('src/user0.ts: takenThings0', run.stdout)
         self.assertIn('src/user1.ts: takenThings1', run.stdout)
+
+    def test_a_model_that_hangs_is_ended(self):
+        self.with_vectors(FAKE.replace('import http.server,', 'import signal, time, http.server,').replace("(here / 'pid')", "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n(here / 'pid')")
+                          .replace('socketserver.UnixStreamServer', 'time.sleep(30)\nsocketserver.UnixStreamServer'))
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            rag.index(self.project, 1)
+        self.assertIn('too slow', errors.getvalue())
+        time.sleep(0.2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.dir / 'model/pid').read_text()), 0)
 
 
 if __name__ == '__main__':
