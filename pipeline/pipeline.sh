@@ -283,11 +283,17 @@ while [ "$LEFT" -gt 0 ]; do
   GROUP=$(items | awk -v me="$ITEM" '$0==me{print g; exit} /^TESTS/{g=""; next} {g=g " #" $0}')
 
   AGAIN=
-  if [ "$(git -C "$BUILD" branch --show-current)" = "$BRANCH" ]; then
+  CURRENT=$(git -C "$BUILD" branch --show-current)
+  if [ "$CURRENT" = "$BRANCH" ] && [ -s "$RUN/start-of-$ITEM" ]; then
     AGAIN=yes
-  else
+  else # A new branch, or a stop before the first session: start-of is written last
     [ -z "$(git -C "$BUILD" status --porcelain)" ] || stop_with "there is unsaved work in $BUILD"
-    git -C "$BUILD" switch -q -c "$BRANCH" 2>/dev/null || stop_with "the branch $BRANCH could not be made. Does it exist already?"
+    if [ "$CURRENT" != "$BRANCH" ]; then
+      git -C "$BUILD" show-ref -q --verify "refs/heads/$BRANCH" && stop_with "the branch $BRANCH exists already"
+      rm -f "$RUN/start-of-$ITEM" # Of an older branch with this name
+      git -C "$BUILD" switch -q -c "$BRANCH" 2>/dev/null || stop_with "the branch $BRANCH could not be made"
+    fi
+    rm -f "$RUN/built-$ITEM"
     # The newest skills and test setup, also when they changed after the first ticket
     git -C "$BUILD" merge-base --is-ancestor "$BASE" HEAD || git -C "$BUILD" merge -q --no-edit "$BASE" >/dev/null || stop_with "$BASE could not be merged into $BRANCH"
     [ -z "$LINT_COUNT" ] || (cd "$BUILD" && bash -c "$LINT_COUNT") > "$RUN/lint-of-$ITEM" 2>/dev/null

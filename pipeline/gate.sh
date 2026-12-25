@@ -8,6 +8,7 @@ BUILD=$1 START=$2 LOG=$3 BEFORE=$4 LINT_COUNT=$5
 shift 5
 cd "$BUILD" || exit 1
 : > "$LOG"
+git rev-parse -q --verify "$START^{commit}" >/dev/null || { echo "The start of this ticket is unknown, so its code cannot be checked"; exit 1; }
 bad=0
 no() { bad=1; echo "$*"; }
 

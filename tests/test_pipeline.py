@@ -176,6 +176,26 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.run_pipeline('run', FAKE='1:build:risky'), 0, self.out)
         self.assertEqual(self.lines('calls'), ['build 1', 'hunt 1', 'build 2', 'hunt 2', 'test run', 'test run'])
 
+    def test_a_stop_before_the_first_session_does_not_blind_the_code_check(self):
+        self.queue('1', '2')
+        self.settings(lint='echo 1')
+        self.sh('git worktree add -q -b feat/ticket-1 ../shop-build main')  # Killed while the lint warnings were counted
+        self.assertEqual(self.run_pipeline('run', FAKE='1:build:risky 1:hunt:todo'), 1)
+        self.assertIn('Left-over', self.out)
+        self.assertNotIn('The lint check did not run', self.out)
+        self.assertEqual(self.run_pipeline('run', FAKE='1:build:risky'), 1)  # The invented TODO is still there
+        start = (self.main / '.pipeline/start-of-1').read_text().strip()
+        self.assertEqual(start, self.sh('git rev-parse main').strip())
+        gate = subprocess.run([KIT / 'gate.sh', self.t / 'shop-build', '', self.t / 'log', '', '', 'src'], env={**self.env, 'TEST_FILES': 'test'}, capture_output=True, text=True)
+        self.assertEqual((gate.returncode, 'unknown' in gate.stdout), (1, True))
+
+    def test_a_ticket_that_is_built_again_is_really_built(self):
+        self.queue('1', '2')
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)
+        self.sh('git -C ../shop-build switch -q --detach feat/ticket-1 && git branch -q -D feat/ticket-2 && git push -q origin --delete test-run/2 && echo 1 > .pipeline/done.txt')
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)
+        self.assertEqual(self.lines('calls').count('build 2'), 2)
+
 
 if __name__ == '__main__':
     unittest.main()
