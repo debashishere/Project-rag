@@ -20,9 +20,13 @@ fi
 [ "${5:-}" = start ] && exit 0
 
 STATE=
-for _ in $(seq 160); do
+for look in $(seq 160); do
   STATE=$(gh run view "$ID" --json status,conclusion --jq '.status + " " + (.conclusion // "")' 2>>"$LOG")
-  case $STATE in completed*) break ;; esac
+  case $STATE in
+    "completed success"|"completed failure") break ;;
+    completed*) [ "$look" -eq 1 ] || break # Cancelled before this call: GitHub never goes on by itself, so start it again
+      gh run rerun "$ID" >> "$LOG" 2>&1 || break ;;
+  esac
   sleep "${GITHUB_WAIT:-15}"
 done
 gh run view "$ID" --json url,jobs --jq '.url, (.jobs[] | select(.conclusion != "skipped") | .name + ": " + (.conclusion // "no result"))' >> "$LOG" 2>&1

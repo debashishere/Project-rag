@@ -30,8 +30,9 @@ case "$1 $2" in
   "issue view") echo "Ticket $3 about the page" ;;
   "run list") [ -n "${GH_OFF:-}" ] || ! git ls-remote --exit-code origin "refs/heads/$4" | grep -q "$6" || echo 7 ;;
   "run view") case "$*" in
-      *status,conclusion*) echo "test run" >> "$T/calls"; [ "$(grep -c 'test run' "$T/calls")" -le "${GH_FAILS:-0}" ] && echo "completed failure" || echo "completed success" ;;
+      *status,conclusion*) [ -n "${GH_CANCELLED:-}" ] && [ ! -e "$T/rerun" ] && { [ -e "$T/looked" ] && echo "completed cancelled" || echo "in_progress "; touch "$T/looked"; exit; }; echo "test run" >> "$T/calls"; [ "$(grep -c 'test run' "$T/calls")" -le "${GH_FAILS:-0}" ] && echo "completed failure" || echo "completed success" ;;
       *) echo "Failed job: tests" ;; esac ;;
+  "run rerun") touch "$T/rerun" ;;
   "run download") echo '<testsuite><testcase classname="page" name="opens"><failure message="button is gone"/></testcase></testsuite>' > "$5/report.xml" ;;
 esac
 '''
@@ -220,6 +221,14 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.run_pipeline('run', '1', FAKE='3:build:nocode', GH_FAILS='1'), 1)
         self.assertIn('not repaired yet', self.out)
         self.assertEqual(self.run_pipeline('run', GH_FAILS='1'), 0, self.out)
+
+    def test_a_cancelled_test_run_is_started_again_by_the_next_run(self):
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run', FAKE='1:build:risky', GH_CANCELLED='1', GITHUB_TRIES='1'), 1)
+        self.assertIn('completed cancelled', self.out)
+        self.assertEqual(self.done(), [])
+        self.assertEqual(self.run_pipeline('run', GH_CANCELLED='1'), 0, self.out)
+        self.assertEqual(self.done(), ['1'])
 
 
 if __name__ == '__main__':
