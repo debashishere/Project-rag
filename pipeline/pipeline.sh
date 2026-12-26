@@ -39,7 +39,7 @@ BASE=main BUILD=$MAIN-build INSTALL= CHECKS=() LINT_COUNT= CODE_PATHS=(.) TEST_F
 RISKY= BUNDLE=3 WORKFLOW=Tests
 # Each session starts small: without the own plugins, skills and MCP servers of the user. They would be read again at every step
 SESSION_FLAGS=(--setting-sources project,local --strict-mcp-config)
-BRANCHES=${BRANCHES:-feat/ticket-} NOTES=${NOTES:-$RUN} RAG_SETTINGS=${RAG_SETTINGS:-$RUN/rag.json} PACK_TOKENS=${PACK_TOKENS:-8000}
+BRANCHES=${BRANCHES:-feat/ticket-} NOTES=${NOTES:-$RUN} RAG_SETTINGS=${RAG_SETTINGS:-$RUN/rag.json} PACK_TOKENS=${PACK_TOKENS:-8000} TASK_CMD=${TASK_CMD:-}
 . "$RUN/config.sh" || { echo "$RUN/config.sh has an error"; exit 2; }
 export TEST_FILES WORKFLOW
 CLAUDE=${CLAUDE_BIN:-claude}
@@ -48,7 +48,7 @@ GUARD=$(python3 -c 'import json, shlex, sys; print(json.dumps({"hooks": {"PreToo
 mkdir -p "$RUN/logs" "$RUN/results" "$RUN/to-post"
 touch "$RUN/done.txt" "$RUN/untested.txt" "$NOTES/TICKETS.md"
 
-items() { tr -d '\r ' < "$RUN/queue.txt" | grep -E '^([0-9]+|TESTS[A-Za-z0-9-]*)$'; }
+items() { tr -d '\r ' < "$RUN/queue.txt" | grep -E '^([0-9]+(-[0-9]+)?|TESTS[A-Za-z0-9-]*)$'; }
 next() { items | grep -vxFf "$RUN/done.txt" | head -1; }
 say() { echo "[$(date +%H:%M)] $*"; }
 ITEM=
@@ -129,7 +129,7 @@ make_pack() {
   local changed=()
   [ -n "$changed_from" ] && changed=(--changed "app:$changed_from")
   # When it fails, the ticket is built without it
-  ( if is_test_group "$ITEM"; then git -C "$BUILD" log -30 --format=%B; else cd "$BUILD" && gh issue view "$ITEM" --json title,body --jq '.title + "\n" + .body'; fi > "$PACK.task" &&
+  ( if is_test_group "$ITEM"; then git -C "$BUILD" log -30 --format=%B; elif [ -n "$TASK_CMD" ]; then cd "$BUILD" && ITEM="$ITEM" bash -c "$TASK_CMD" _ "$ITEM"; else cd "$BUILD" && gh issue view "$ITEM" --json title,body --jq '.title + "\n" + .body'; fi > "$PACK.task" &&
     { RAG_CONFIG=$RAG_SETTINGS "$RAG" index >> "$LOG.rag" || true; } && # Without a new index, the last one is still good
     RAG_CONFIG=$RAG_SETTINGS "$RAG" pack "$PACK.task" --budget "$PACK_TOKENS" ${changed[@]+"${changed[@]}"} > "$PACK" ) 2>> "$LOG.rag" || rm -f "$PACK"
   rm -f "$PACK.task"

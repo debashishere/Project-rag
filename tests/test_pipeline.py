@@ -391,6 +391,20 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual((green.returncode, red.returncode), (0, 1), green.stdout)
         self.assertIn('the red one', told)
 
+    def test_split_tickets_and_task_cmd(self):
+        self.queue('1-01', '1-02')
+        (self.t / 'bin/gh').write_text('#!/bin/bash\n[ "$1 $2" = "issue view" ] && exit 1\n' + (self.t / 'bin/gh').read_text().split('\n', 1)[1])
+        (self.t / 'bin/gh').chmod(0o755)
+        task_script = self.t / 'read-task.sh'
+        task_script.write_text('#!/bin/bash\necho "Custom task for $1 page"\n')
+        task_script.chmod(0o755)
+        with open(self.main / '.pipeline/config.sh', 'a') as config:
+            config.write(f"TASK_CMD='{task_script} \"$1\"'\n")
+        self.assertEqual(self.run_pipeline('run'), 0, self.out)
+        self.assertEqual(self.done(), ['1-01', '1-02'])
+        self.assertIn('feat/ticket-1-02', self.sh('git branch'))
+        self.assertNotIn('**search problem**', (self.main / '.pipeline/JOURNAL.md').read_text())
+
 
 if __name__ == '__main__':
     unittest.main()
