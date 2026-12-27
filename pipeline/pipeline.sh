@@ -39,14 +39,30 @@ BASE=main BUILD=$MAIN-build INSTALL= CHECKS=() LINT_COUNT= CODE_PATHS=(.) TEST_F
 RISKY= BUNDLE=3 WORKFLOW=Tests HUNT_GROUP=${HUNT_GROUP:-1}
 # Each session starts small: without the own plugins, skills and MCP servers of the user. They would be read again at every step
 SESSION_FLAGS=(--setting-sources project,local --strict-mcp-config)
+ENGINE=${ENGINE:-claude} MODEL=${MODEL:-}
 BRANCHES=${BRANCHES:-feat/ticket-} NOTES=${NOTES:-$RUN} RAG_SETTINGS=${RAG_SETTINGS:-$RUN/rag.json} PACK_TOKENS=${PACK_TOKENS:-8000} TASK_CMD=${TASK_CMD:-}
 . "$RUN/config.sh" || { echo "$RUN/config.sh has an error"; exit 2; }
 export TEST_FILES WORKFLOW
-CLAUDE=${CLAUDE_BIN:-claude}
-# Long code files are not printed whole, see read_guard.py
+case $ENGINE in
+  claude) CLAUDE=${CLAUDE_BIN:-claude} ENGINE_NAME=Claude ;;
+  agy) AGY=${AGY_BIN:-agy} ENGINE_NAME="Antigravity${MODEL:+ ($MODEL)}" ;;
+  *) echo "Unknown ENGINE '$ENGINE' in $RUN/config.sh (use claude or agy)"; exit 2 ;;
+esac
+# Long code files are not printed whole, see read_guard.py (and agy_guard.py adds git/gh locks for agy)
 GUARD=$(python3 -c 'import json, shlex, sys; print(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash|Read", "hooks": [{"type": "command", "command": "python3 " + shlex.quote(sys.argv[1])}]}]}}))' "$KIT/read_guard.py")
+AGY_GUARD_DIR=$RUN/agy-guard
 mkdir -p "$RUN/logs" "$RUN/results" "$RUN/to-post"
-touch "$RUN/done.txt" "$RUN/untested.txt" "$RUN/unhunted.txt" "$NOTES/TICKETS.md"
+touch "$RUN/done.txt" "$RUN/untested.txt" "$RUN/unhunted.txt" "$NOTES/TICKETS.md" "$RUN/build-log.txt"
+
+build_state() { awk -F'\t' -v id="$1" '$1==id{val=$2} END{print val}' "$RUN/build-log.txt" 2>/dev/null; }
+clear_build_state() {
+  local tmp; tmp=$(mktemp)
+  awk -F'\t' -v id="$1" '$1!=id' "$RUN/build-log.txt" 2>/dev/null > "$tmp" && mv "$tmp" "$RUN/build-log.txt"
+}
+set_build_state() {
+  clear_build_state "$1"
+  printf '%s\t%s\n' "$1" "$2" >> "$RUN/build-log.txt"
+}
 
 items() { tr -d '\r ' < "$RUN/queue.txt" | grep -E '^([0-9]+(-[0-9]+)?|TESTS[A-Za-z0-9-]*)$'; }
 next() { items | grep -vxFf "$RUN/done.txt" | head -1; }
@@ -114,10 +130,13 @@ if [ -n "$INSTALL" ] && [ "$(cat "$RUN/installed" 2>/dev/null)" != "$INSTALL" ];
 fi
 
 last_words() { python3 -c 'import json,sys
-for l in reversed(open(sys.argv[1]).read().splitlines()):
+for l in reversed(open(sys.argv[1], errors="replace").read().splitlines()):
     try: d = json.loads(l)
     except ValueError: print(l[:300]); break
-    if d.get("type") == "result": print(str(d.get("result"))[:600]); break' "$1"; }
+    if d.get("type") == "result": print(str(d.get("result"))[:600]); break
+    if d.get("event") == "result":
+        r = d.get("result") or {}
+        print(str(r.get("response") or r.get("error") or r.get("status") or "")[:600]); break' "$1"; }
 
 # The context pack for a session. RAG=off builds without it, to compare
 RAG=${RAG:-$(dirname "$KIT")/rag.py}
@@ -144,13 +163,94 @@ make_pack() {
 cost() {
   python3 - "$1" <<'PY'
 import json, sys
+agy_steps = 0
+agy_result = None
 for line in open(sys.argv[1], errors='replace'):
     try: d = json.loads(line)
     except ValueError: continue
-    if isinstance(d, dict) and d.get('type') == 'result':
+    if not isinstance(d, dict): continue
+    if d.get('type') == 'result':
         u = d.get('usage') or {}
         read = sum(u.get(k) or 0 for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
         print(f"{(d.get('duration_ms') or 0) / 60000:.0f} min, {d.get('num_turns')} turns, {read / 1e6:.1f}M tokens read", end='')
+        break
+    if d.get('event') == 'step_update':
+        su = d.get('step_update') or {}
+        if su.get('step_type') == 'agent_response' and su.get('state') == 'DONE':
+            agy_steps += 1
+    elif d.get('event') == 'result':
+        agy_result = d.get('result') or {}
+else:
+    if agy_result is not None:
+        u = agy_result.get('usage') or {}
+        read = (u.get('input_tokens') or 0) + (u.get('cache_read_tokens') or 0)
+        turns = agy_steps or agy_result.get('num_turns') or 0
+        print(f"{(agy_result.get('duration_seconds') or 0) / 60:.0f} min, {turns} turns, {read / 1e6:.1f}M tokens read", end='')
+PY
+}
+
+prepare_agy_guard() {
+  mkdir -p "$AGY_GUARD_DIR/.agents"
+  python3 - "$KIT/agy_guard.py" "$AGY_GUARD_DIR/.agents/hooks.json" <<'PY'
+import json, shlex, sys
+script, out = sys.argv[1:]
+cfg = {
+    "pipeline-guard": {
+        "PreToolUse": [
+            {
+                "matcher": "run_command|read_file|view_file",
+                "hooks": [
+                    {"type": "command", "command": "python3 " + shlex.quote(script), "timeout": 10}
+                ],
+            }
+        ]
+    }
+}
+with open(out, 'w') as f:
+    json.dump(cfg, f, indent=2)
+PY
+}
+
+skill_loaded() {
+  local skill=$1 log=$2
+  if [ "$ENGINE" = agy ]; then
+    python3 - "$skill" "$log" <<'PY'
+import json, sys
+skill, log = sys.argv[1:]
+needle = f'skills/{skill}/SKILL.md'
+for line in open(log, errors='replace'):
+    try: d = json.loads(line)
+    except ValueError: continue
+    if not isinstance(d, dict) or d.get('event') != 'step_update':
+        continue
+    su = d.get('step_update') or {}
+    if su.get('state') != 'DONE':
+        continue
+    ti = su.get('tool_info') or {}
+    name = su.get('tool_name') or ti.get('name') or ''
+    if name not in ('read_file', 'view_file'):
+        continue
+    params = ti.get('parameters') or {}
+    path = str(params.get('Path') or params.get('AbsolutePath') or '')
+    if needle in path:
+        sys.exit(0)
+sys.exit(1)
+PY
+  else
+    grep -qE "\"name\":\"Skill\",\"input\":\{[^}]*\"$skill\"|\"file_path\":\"[^\"]*skills/$skill/SKILL.md\"" "$log"
+  fi
+}
+
+agy_status_ok() {
+  python3 - "$1" <<'PY'
+import json, sys
+status = None
+for line in open(sys.argv[1], errors='replace'):
+    try: d = json.loads(line)
+    except ValueError: continue
+    if isinstance(d, dict) and d.get('event') == 'result':
+        status = (d.get('result') or {}).get('status')
+sys.exit(0 if status == 'SUCCESS' else 1)
 PY
 }
 
@@ -176,27 +276,47 @@ This hunt covers several tickets, built one after another and not hunted yet: $H
 
 Rules of this project. They come before the instructions above:
 $(cat "$RUN/rules.md")"
+  if [ "$ENGINE" = agy ]; then
+    prompt="$prompt
+
+Engine note (Antigravity):
+- Load skills with read_file from .claude/skills/<name>/SKILL.md (for example .claude/skills/$skill/SKILL.md).
+- Ignore any Co-Authored-By line for Claude; end each commit message with: Co-Authored-By: ${MODEL:-Gemini} <noreply@google.com>"
+  fi
   make_pack "$changed_from" && extra="$extra
 Start with $PACK: files, notes and code that probably matter for this ticket. It finds only about half of the files, and the real file counts, not the pack: open it before you change it.
 To find where something is done, ask in a short sentence before you use grep: \`RAG_CONFIG=$RAG_SETTINGS $RAG search --kind code \"who may cancel an order\"\` (or --kind test, doc). It knows the work up to the start of this session. Use grep for an exact name that you already know."
-  journal "$what $([ -n "$AGAIN" ] && echo continued || echo started) in a new Claude"
+  journal "$what $([ -n "$AGAIN" ] && echo continued || echo started) in a new $ENGINE_NAME"
   say "$ITEM: $what $([ -n "$AGAIN" ] && echo continued || echo started)"
-  (bash -c 'echo $PPID' > "$RUN/lock/session" # This subshell lives as long as its Claude, also when the script is killed
-    cd "$BUILD" && printf '%s\n\n%s\n' "$prompt" "$extra" | "$CLAUDE" -p --name "$what $ITEM" --output-format stream-json --verbose \
-    --permission-mode auto --permission-prompts none --add-dir "$NOTES" \
-    ${SESSION_FLAGS[@]+"${SESSION_FLAGS[@]}"} --settings "$GUARD" \
-    --disallowedTools "Bash(git push *)" "Bash(git merge *)" "Bash(gh pr *)" "Bash(gh issue create *)" "Bash(gh issue edit *)" "Bash(gh issue close *)" "Bash(gh issue comment *)" \
-  ) > "$LOG" 2>&1
-  code=$?
-  rm -f "$RUN/lock/session"
-  [ $code -eq 0 ] || { last_words "$LOG"; stop_with "$ITEM: Claude ended with an error ($code). Usage limit or network? Log: $LOG"; }
+  if [ "$ENGINE" = agy ]; then
+    prepare_agy_guard
+    local full_prompt agy_args=(--output-format stream-json --add-dir "$NOTES" --add-dir "$AGY_GUARD_DIR" --settings '{"toolPermission":"always-proceed"}')
+    [ -z "$MODEL" ] || agy_args+=(--model "$MODEL")
+    full_prompt=$(printf '%s\n\n%s\n' "$prompt" "$extra")
+    (bash -c 'echo $PPID' > "$RUN/lock/session"
+      cd "$BUILD" && "$AGY" "${agy_args[@]}" -p="$full_prompt"
+    ) > "$LOG" 2>&1
+    code=$?
+    rm -f "$RUN/lock/session"
+    [ $code -eq 0 ] && agy_status_ok "$LOG" || { last_words "$LOG"; stop_with "$ITEM: $ENGINE_NAME ended with an error ($code). Usage limit or network? Log: $LOG"; }
+  else
+    (bash -c 'echo $PPID' > "$RUN/lock/session" # This subshell lives as long as its Claude, also when the script is killed
+      cd "$BUILD" && printf '%s\n\n%s\n' "$prompt" "$extra" | "$CLAUDE" -p --name "$what $ITEM" --output-format stream-json --verbose \
+      --permission-mode auto --permission-prompts none --add-dir "$NOTES" \
+      ${SESSION_FLAGS[@]+"${SESSION_FLAGS[@]}"} --settings "$GUARD" \
+      --disallowedTools "Bash(git push *)" "Bash(git merge *)" "Bash(gh pr *)" "Bash(gh issue create *)" "Bash(gh issue edit *)" "Bash(gh issue close *)" "Bash(gh issue comment *)" \
+    ) > "$LOG" 2>&1
+    code=$?
+    rm -f "$RUN/lock/session"
+    [ $code -eq 0 ] || { last_words "$LOG"; stop_with "$ITEM: Claude ended with an error ($code). Usage limit or network? Log: $LOG"; }
+  fi
   [ -s "$RESULT" ] || { last_words "$LOG"; stop_with "$ITEM: no result was written. Log: $LOG"; }
 
   # The script checks for itself and does not only believe the result
   STATE=$(head -1 "$RESULT")
   sed 's/^/    /' "$RESULT"
   case $STATE in DONE|"DONE no code") ;; *) journal "**blocked**, because:"; add_result; stop_with "$ITEM is blocked. Read $RESULT" ;; esac
-  grep -qE "\"name\":\"Skill\",\"input\":\{[^}]*\"$skill\"|\"file_path\":\"[^\"]*skills/$skill/SKILL.md\"" "$LOG" || stop_with "$ITEM: the skill $skill was not loaded, so this $what does not count"
+  skill_loaded "$skill" "$LOG" || stop_with "$ITEM: the skill $skill was not loaded, so this $what does not count"
   local word
   for word in $required_words; do
     grep -qi "$word" "$RESULT" || stop_with "$ITEM: the $what does not report \"$word\""
@@ -354,6 +474,7 @@ while [ "$LEFT" -gt 0 ]; do
       git -C "$BUILD" switch -q -c "$BRANCH" 2>/dev/null || stop_with "the branch $BRANCH could not be made"
     fi
     rm -f "$RUN/built-$ITEM"
+    clear_build_state "$ITEM"
     # The newest skills and test setup, also when they changed after the first ticket
     git -C "$BUILD" merge-base --is-ancestor "$BASE" HEAD || git -C "$BUILD" merge -q --no-edit "$BASE" >/dev/null || stop_with "$BASE could not be merged into $BRANCH"
     [ -z "$LINT_COUNT" ] || (cd "$BUILD" && bash -c "$LINT_COUNT") > "$RUN/lint-of-$ITEM" 2>/dev/null
@@ -364,10 +485,10 @@ while [ "$LEFT" -gt 0 ]; do
   if is_test_group "$ITEM"; then
     review_and_gate
   else
-    if [ ! -f "$RUN/built-$ITEM" ]; then
+    if [ ! -f "$RUN/built-$ITEM" ] && [ -z "$(build_state "$ITEM")" ]; then
       session ticket.md "$RUN/results/$ITEM.txt" build solid-code
       if [ "$STATE" = DONE ] && [ "$(git -C "$BUILD" rev-parse HEAD)" = "$START" ]; then stop_with "$ITEM: it says done, but nothing was committed"; fi
-      echo "$STATE" > "$RUN/built-$ITEM"
+      set_build_state "$ITEM" "$STATE"
     fi
     # Nothing to hunt in when a ticket changed no code
     changed=; [ "$(git -C "$BUILD" rev-parse HEAD)" = "$START" ] || changed=yes

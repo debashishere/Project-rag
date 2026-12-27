@@ -447,6 +447,121 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('feat/ticket-1-02', self.sh('git branch'))
         self.assertNotIn('**search problem**', (self.main / '.pipeline/JOURNAL.md').read_text())
 
+    def test_agy_engine_runs_with_real_stream_json_and_guard(self):
+        agy = r'''#!/bin/bash
+prompt=
+printf '%s\n' "$@" >> "$T/agy-flags"
+for a in "$@"; do
+  case "$a" in -p=*) prompt=${a#-p=} ;; esac
+done
+result=$(echo "$prompt" | grep -oE '/[^ ]*/results/[A-Za-z0-9-]+\.txt' | head -1)
+kind=build skill=solid-code; case $result in *-hunt.txt) kind=hunt skill=bug-hunt ;; esac
+n=$(basename "$result" .txt); n=${n%-hunt}
+echo "agy-$kind $n" >> "$T/calls"; echo "$prompt" > "$T/agy-prompt-$kind-$n"
+does=$(echo " $FAKE " | grep -oE " $n:$kind:[a-z]+" | cut -d: -f3)
+echo '{"event":"init","conversation_id":"c1","init":{"model":"gemini-helium-high","permission_mode":"always-proceed"}}'
+echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":100000,"cache_read_tokens":50000}}}'
+if [ "$does" = deniedskill ]; then
+  echo '{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":".claude/skills/'$skill'/SKILL.md"},"error":{"message":"denied"}}}}'
+elif [ "$does" != unskilled ]; then
+  echo '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":".claude/skills/'$skill'/SKILL.md"},"output":"10 lines"}}}'
+fi
+echo '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":20000,"cache_read_tokens":30000}}}'
+if [ "$does" = statuserr ]; then
+  echo '{"event":"result","result":{"conversation_id":"c1","status":"ERROR","error":"Individual quota reached","duration_seconds":10,"num_turns":1,"usage":{"input_tokens":100,"cache_read_tokens":0}}}'
+  exit 0
+fi
+echo "// $kind $n" >> src/page.js; git add -A; git commit -qm "$kind $n"
+{ echo DONE
+  [ $kind = hunt ] && echo "Risk: low" && printf '%s: tried\n' Stranger Twice Halfway Edges Clock Untrue Before; } > "$result"
+echo '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"DONE\n","duration_seconds":60,"num_turns":1,"usage":{"input_tokens":120000,"cache_read_tokens":80000}}}'
+'''
+        (self.t / 'bin/agy').write_text(agy)
+        (self.t / 'bin/agy').chmod(0o755)
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run', ENGINE='agy', MODEL='gemini-helium-high'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['agy-build 1', 'agy-hunt 1', 'test run'])
+        flags = self.lines('agy-flags')
+        self.assertIn('--output-format', flags)
+        self.assertIn('stream-json', flags)
+        self.assertIn('--model', flags)
+        self.assertIn('gemini-helium-high', flags)
+        guard_dir = self.main / '.pipeline/agy-guard'
+        self.assertIn(str(guard_dir), flags)
+        hooks_cfg = json.loads((guard_dir / '.agents/hooks.json').read_text())
+        self.assertIn('pipeline-guard', hooks_cfg)
+        self.assertIn('Co-Authored-By: gemini-helium-high', '\n'.join(self.lines('agy-prompt-build-1')))
+        journal = (self.main / '.pipeline/JOURNAL.md').read_text()
+        self.assertIn('Antigravity (gemini-helium-high)', journal)
+        self.assertIn('1 min, 2 turns, 0.2M tokens read', journal)
+
+        # Unskilled, denied skill read, and status=ERROR are all rejected
+        for does, reason in (('unskilled', 'was not loaded'), ('deniedskill', 'was not loaded'), ('statuserr', 'ended with an error')):
+            with self.subTest(does):
+                self.setUp()
+                (self.t / 'bin/agy').write_text(agy)
+                (self.t / 'bin/agy').chmod(0o755)
+                self.queue('1')
+                self.assertEqual(self.run_pipeline('run', ENGINE='agy', MODEL='gemini-helium-high', FAKE=f'1:build:{does}'), 1)
+                self.assertIn(reason, self.out)
+                self.assertEqual(self.done(), [])
+
+        # Unknown ENGINE fails cleanly
+        self.assertEqual(self.run_pipeline('run', ENGINE='bogus'), 2)
+        self.assertIn("Unknown ENGINE 'bogus'", self.out)
+
+    def test_agy_guard_denies_forbidden_git_gh_and_long_files(self):
+        guard = KIT / 'agy_guard.py'
+        long_file = self.t / 'long.ts'
+        long_file.write_text('export function award() {\n' + '  x();\n' * 300 + '}\n')
+
+        def ask(tool, args):
+            done = subprocess.run(
+                ['python3', guard],
+                input=json.dumps({'toolCall': {'name': tool, 'args': args}, 'cwd': str(self.t)}),
+                capture_output=True, text=True, check=True,
+            )
+            return json.loads(done.stdout)
+
+        for cmd in (
+            'git push',
+            'git push origin main',
+            'git -C /tmp/repo push origin test',
+            '/usr/bin/git push origin main',
+            'cd src && git push origin main',
+            'bash -c "echo ok && git push"',
+            'echo $(git push origin main)',
+            'git merge main',
+            'gh pr create --title x',
+            'gh pr list',
+            'gh -R a/b pr merge 1',
+            'gh issue create --title x',
+            'gh issue edit 1',
+            'gh issue close 1',
+            'gh issue comment 1 --body hi',
+        ):
+            res = ask('run_command', {'CommandLine': cmd})
+            self.assertEqual(res['decision'], 'deny', cmd)
+
+        for cmd in (
+            'git status',
+            'git merge-base main HEAD',
+            'git commit -m "document git push lock"',
+            'git commit -m "note (git push) in parens"',
+            'gh issue view 12',
+            'gh run list',
+            'echo "git push"',
+        ):
+            res = ask('run_command', {'CommandLine': cmd})
+            self.assertEqual(res['decision'], 'allow', cmd)
+
+        denied_read = ask('read_file', {'Path': str(long_file)})
+        self.assertEqual(denied_read['decision'], 'deny')
+        self.assertIn('1: export function award()', denied_read['reason'])
+        self.assertEqual(ask('read_file', {'Path': str(long_file), 'StartLine': 1, 'EndLine': 50})['decision'], 'allow')
+        self.assertEqual(ask('run_command', {'CommandLine': f'cat {long_file}'})['decision'], 'deny')
+        self.assertEqual(ask('run_command', {'CommandLine': f"sed -n '1,40p' {long_file}"})['decision'], 'allow')
+
 
 if __name__ == '__main__':
     unittest.main()

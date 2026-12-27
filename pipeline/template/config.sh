@@ -31,5 +31,9 @@ BUNDLE=3
 # More saves time and usage; a bug is found later, so keep it small
 HUNT_GROUP=1
 
+# Which CLI runs each session: claude or agy (Antigravity). Optional MODEL picks a model for agy
+ENGINE=claude
+MODEL=''
+
 # The name of the test workflow on GitHub (its line "name:")
 WORKFLOW=Tests
