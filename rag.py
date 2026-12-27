@@ -360,6 +360,7 @@ def index_history(db, source, folder):
 
 
 MANY_NEW = 1000  # Fewer new files than this are never strange
+MANY_COPIES = 200  # A project has a few equal files of its own. One old copy of SpoilerAlert brings about 600
 
 
 def most_new(added):
@@ -370,7 +371,7 @@ def most_new(added):
 def index(project, seconds=None, grow=False):
     for source in project.sources:
         project.folder(source)  # A wrong path must not empty the index
-    count, added = Counter(), Counter()
+    count, added, present, new = Counter(), Counter(), Counter(), []
     with contextlib.closing(connect(project, must_exist=False)) as db:
         with db:  # All of it or nothing
             db.execute('BEGIN IMMEDIATE')  # Another run ends first, so that what is read here stays true
@@ -393,6 +394,7 @@ def index(project, seconds=None, grow=False):
                         count['with a key'] += 1  # Stays out, and an older copy is removed below
                         continue
                     digest = hashlib.sha1(data).hexdigest()
+                    present[digest] += 1
                     old = known.pop((source['name'], path), None)
                     if old and old[1] == digest:
                         count['same'] += 1
@@ -402,6 +404,7 @@ def index(project, seconds=None, grow=False):
                     count['changed' if old else 'new'] += 1
                     if not old:
                         added[source['name'], path.split('/')[0]] += 1
+                        new.append((source['name'], path.split('/')[0], digest))
                     file = db.execute('INSERT INTO files (source, path, hash) VALUES (?, ?, ?)', (source['name'], path, digest)).lastrowid
                     for first, last, title, body in pieces(path, text):
                         piece = db.execute('INSERT INTO pieces (file, first, last, kind, title, body) VALUES (?, ?, ?, ?, ?, ?)',
@@ -411,6 +414,10 @@ def index(project, seconds=None, grow=False):
             if before and count['new'] > max(before, MANY_NEW) and not grow:  # Usually copies of the project, which hide the real files
                 raise Problem(f'{count["new"]} new files, but only {before} were known. The index stays as it was. Most are in '
                               f'{most_new(added)}. Add that to "skip", or run "rag index --grow" if they belong there')
+            copies = Counter((source, folder) for source, folder, digest in new if present[digest] > 1)  # A moved file is there only once
+            if sum(copies.values()) > MANY_COPIES and not grow:
+                raise Problem(f'{sum(copies.values())} new files are exact copies of other files. The index stays as it was. Most are in '
+                              f'{most_new(copies)}. Add that to "skip", or run "rag index --grow" if they belong there')
             for file, _ in known.values():
                 forget(db, file)
                 count['removed'] += 1

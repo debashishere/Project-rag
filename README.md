@@ -69,6 +69,8 @@ python convert_hf_to_gguf.py CodeRankEmbed --outtype f16 --outfile CodeRankEmbed
 
 ## Private data
 
+An update is refused, and the last index stays, when it brings more new files than the project had (and more than 1,000), or more than 200 exact copies of files that are still there. Usually an old copy of the project lies in a folder: add it to `skip`. If the files belong there, run `rag index --grow`.
+
 Never read: `.env` files, key files, and every file or commit message with something that looks like a known key. This check does not know every kind of secret, so also use `skip`. The index holds copies of your texts and only your user can open it.
 
 ## How good is it?

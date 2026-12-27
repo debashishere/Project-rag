@@ -250,6 +250,36 @@ class RagTest(unittest.TestCase):
         self.assertEqual(self.found('takenLots'), ['src/lotClaims.ts', 'src/run.ts'])  # The last good index still works
         self.assertEqual(rag.index(self.project, grow=True)['new'], 30)
 
+    def limit_copies(self, most):
+        before = rag.MANY_COPIES
+        rag.MANY_COPIES = most
+        self.addCleanup(setattr, rag, 'MANY_COPIES', before)
+
+    def test_one_copy_of_the_project_is_refused(self):
+        self.limit_copies(2)
+        rag.index(self.project)
+        for path in ('src/lotClaims.ts', 'src/run.ts', 'docs/rules.md'):
+            self.write(f'backup/{path}', (self.dir / path).read_text())
+        with self.assertRaisesRegex(rag.Problem, '3 new files are exact copies.*"backup" of the source "app"'):
+            rag.index(self.project)
+        self.assertEqual(self.found('takenLots'), ['src/lotClaims.ts', 'src/run.ts'])  # The last good index still works
+        self.assertEqual(rag.index(self.project, grow=True)['new'], 3)
+        self.assertEqual(rag.index(self.project)['same'], 6)  # Accepted once, not asked again
+
+    def test_copies_are_also_refused_in_the_first_index(self):
+        self.limit_copies(2)
+        for n in range(3):
+            self.write(f'backup{n}/lotClaims.ts', (self.dir / 'src/lotClaims.ts').read_text())
+        with self.assertRaisesRegex(rag.Problem, 'exact copies'):
+            rag.index(self.project)
+
+    def test_a_moved_folder_is_no_copy(self):
+        self.limit_copies(0)
+        rag.index(self.project)
+        (self.dir / 'src').rename(self.dir / 'lib')
+        count = rag.index(self.project)
+        self.assertEqual((count['new'], count['removed']), (2, 2))
+
     def test_odd_input_is_no_crash(self):
         rag.index(self.project)
         with rag.Index(self.project) as idx:
