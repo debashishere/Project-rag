@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the tickets of a project one after another, each in a new Claude with an empty context.
 # A second new Claude hunts for bugs in it, gate.sh checks the added code, and github.sh runs every test on GitHub:
-# at once for a risky change, together for a few safe ones. A ticket is done only when that has passed.
+# at once for a risky change, together for a few safe ones. With HUNT_GROUP, one hunt and its tests cover several tickets.
 # What Claude says is not enough: the script checks for itself. See docs/MANUAL.md.
 #   pipeline.sh setup      make the settings for the project in this folder
 #   pipeline.sh run        build all tickets that are left
@@ -36,7 +36,7 @@ fi
 
 # The settings, see template/config.sh
 BASE=main BUILD=$MAIN-build INSTALL= CHECKS=() LINT_COUNT= CODE_PATHS=(.) TEST_FILES='(^|/)(tests?|__tests__|e2e|spec)/|\.(test|spec)\.|(^|/)test_'
-RISKY= BUNDLE=3 WORKFLOW=Tests
+RISKY= BUNDLE=3 WORKFLOW=Tests HUNT_GROUP=${HUNT_GROUP:-1}
 # Each session starts small: without the own plugins, skills and MCP servers of the user. They would be read again at every step
 SESSION_FLAGS=(--setting-sources project,local --strict-mcp-config)
 BRANCHES=${BRANCHES:-feat/ticket-} NOTES=${NOTES:-$RUN} RAG_SETTINGS=${RAG_SETTINGS:-$RUN/rag.json} PACK_TOKENS=${PACK_TOKENS:-8000} TASK_CMD=${TASK_CMD:-}
@@ -46,7 +46,7 @@ CLAUDE=${CLAUDE_BIN:-claude}
 # Long code files are not printed whole, see read_guard.py
 GUARD=$(python3 -c 'import json, shlex, sys; print(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash|Read", "hooks": [{"type": "command", "command": "python3 " + shlex.quote(sys.argv[1])}]}]}}))' "$KIT/read_guard.py")
 mkdir -p "$RUN/logs" "$RUN/results" "$RUN/to-post"
-touch "$RUN/done.txt" "$RUN/untested.txt" "$NOTES/TICKETS.md"
+touch "$RUN/done.txt" "$RUN/untested.txt" "$RUN/unhunted.txt" "$NOTES/TICKETS.md"
 
 items() { tr -d '\r ' < "$RUN/queue.txt" | grep -E '^([0-9]+(-[0-9]+)?|TESTS[A-Za-z0-9-]*)$'; }
 next() { items | grep -vxFf "$RUN/done.txt" | head -1; }
@@ -66,6 +66,7 @@ case "${1:-help}" in
     echo "Done: $(grep -c . "$RUN/done.txt") of $(items | grep -c .)"
     items | while read -r i; do
       if [ -f "$RUN/gate-$i" ] && [ -e "$RUN/must-test" ]; then echo "  failed      $i"
+      elif grep -qxF "$i" "$RUN/unhunted.txt"; then echo "  no hunt yet $i"
       elif grep -qxF "$i" "$RUN/done.txt"; then echo "  done        $i"
       elif [ -f "$RUN/start-of-$i" ]; then echo "  unfinished  $i"
       else echo "  -           $i"; fi
@@ -129,7 +130,8 @@ make_pack() {
   local changed=()
   [ -n "$changed_from" ] && changed=(--changed "app:$changed_from")
   # When it fails, the ticket is built without it
-  ( if is_test_group "$ITEM"; then git -C "$BUILD" log -30 --format=%B; elif [ -n "$TASK_CMD" ]; then cd "$BUILD" && ITEM="$ITEM" bash -c "$TASK_CMD" _ "$ITEM"; else cd "$BUILD" && gh issue view "$ITEM" --json title,body --jq '.title + "\n" + .body'; fi > "$PACK.task" &&
+  ( if is_test_group "$ITEM"; then git -C "$BUILD" log -30 --format=%B; else cd "$BUILD" && for i in ${HUNT:-$ITEM}; do
+      if [ -n "$TASK_CMD" ]; then ITEM="$i" bash -c "$TASK_CMD" _ "$i"; else gh issue view "$i" --json title,body --jq '.title + "\n" + .body'; fi || exit 1; done; fi > "$PACK.task" &&
     { RAG_CONFIG=$RAG_SETTINGS "$RAG" index >> "$LOG.rag" || true; } && # Without a new index, the last one is still good
     RAG_CONFIG=$RAG_SETTINGS "$RAG" pack "$PACK.task" --budget "$PACK_TOKENS" ${changed[@]+"${changed[@]}"} > "$PACK" ) 2>> "$LOG.rag" || rm -f "$PACK"
   rm -f "$PACK.task"
@@ -163,6 +165,10 @@ session() {
   fi
   if [ "$what" != build ] && [ -s "$RUN/must-test" ] && ! cmp -s "$RUN/must-test" "$RUN/gate-$ITEM"; then
     extra="$extra An earlier test run failed. Fix the causes in the code, not the checks. What failed: $(cat "$RUN/must-test")"
+  fi
+  if [ "$what" = "bug hunt" ] && [ "$HUNT" != "$ITEM" ]; then
+    extra="$extra
+This hunt covers several tickets, built one after another and not hunted yet: $HUNT. Where the instructions say \"the ticket\", they mean each of these. The work of all of them is \`git diff $START..HEAD\`; the work of one is on its own branch, from the commit in $RUN/start-of-<ticket> to the branch $BRANCHES<ticket>. Read every ticket and its builder's notes. Go through the attacks for each ticket, then attack where they meet: what one ticket built and a later one changed. Commit every fix on the branch \`$BRANCH\`. In the report, name the ticket at each finding and at each attack; it may have 10 lines for each ticket."
   fi
   as_is() { printf %s "$1" | sed 's/[&|\\]/\\&/g'; } # A folder like R&D means something to sed
   prompt=$(sed -e "s|@NAME@|$(name "$ITEM")|g" -e "s|@ITEM@|$ITEM|g" -e "s|@BUILD@|$(as_is "$BUILD")|g" -e "s|@BRANCH@|$(as_is "$BRANCH")|g" -e "s|@NOTES@|$(as_is "$NOTES")|g" -e "s|@RUN@|$(as_is "$RUN")|g" -e "s|@RESULT@|$(as_is "$RESULT")|g" -e "s|@GROUP@|$GROUP|g" -e "s|@START@|$START|g" "$([ -f "$RUN/$template" ] && echo "$RUN/$template" || echo "$KIT/prompts/$template")")
@@ -209,16 +215,22 @@ To find where something is done, ask in a short sentence before you use grep: \`
 # Keeps what was refused for the next Claude and for the journal
 refused() { sed 's/^/    /' "$RUN/gate-$ITEM"; journal "$1 **refused**. Log: $2"; sed 's/^/  - /' "$RUN/gate-$ITEM" >> "$RUN/JOURNAL.md"; }
 
-gate() {
-  local log=$RUN/logs/$ITEM-gate-$(date +%m%d-%H%M%S).log
+# The added code, and what GitHub still tested meanwhile
+code_check() {
+  log=$RUN/logs/$ITEM-gate-$(date +%m%d-%H%M%S).log
   if ! "$KIT/gate.sh" "$BUILD" "$START" "$log" "$(cat "$RUN/lint-of-$ITEM" 2>/dev/null)" "$LINT_COUNT" "${CODE_PATHS[@]}" > "$RUN/gate-$ITEM"; then refused "code check" "$log"; return 1; fi
-  settle_tests "$log" || return 1
+  settle_tests "$log"
+}
+
+gate() {
+  local log
+  code_check || return 1
   if ! must_test; then
     grep -qxF "$ITEM" "$RUN/untested.txt" || echo "$ITEM" >> "$RUN/untested.txt"
     rm -f "$RUN/gate-$ITEM"; journal "code check passed. Safe change: its tests run on GitHub together with the next ones"; return 0
   fi
   if [ -e "$RUN/must-test" ] || [ "$LEFT" -eq 1 ] || [ "$(items | tail -1)" = "$ITEM" ]; then # A repair, or nothing to do meanwhile
-    say "$ITEM: every test on GitHub, for$(sed 's/^/ /' "$RUN/untested.txt" | tr -d '\n') $ITEM"
+    say "$ITEM: every test on GitHub, for$(sed 's/^/ /' "$RUN/untested.txt" | tr -d '\n') $HUNT"
     start_tests "$log"; settle_tests "$log"; return
   fi
   say "$ITEM: every test on GitHub. The next ticket starts meanwhile"
@@ -267,6 +279,29 @@ must_test() {
   [ $(($(grep -c . "$RUN/untested.txt") + 1)) -ge "$BUNDLE" ]
 }
 
+# One hunt for up to $HUNT_GROUP tickets that follow each other. The parts of one ticket stay together when they fit
+hunt_now() {
+  local waiting parts coming
+  [ -e "$RUN/must-test" ] && return 0 # A repair does not wait
+  coming=$(items | grep -vxFf "$RUN/done.txt" | grep -vxF "$ITEM" | head -1)
+  [ "$LEFT" -eq 1 ] || [ -z "$coming" ] || is_test_group "$coming" && return 0
+  waiting=$(grep -c . "$RUN/unhunted.txt")
+  [ "$waiting" -ge "$HUNT_GROUP" ] && return 0
+  [ "${coming%%-*}" = "${ITEM%%-*}" ] && return 1
+  parts=$(items | grep -vxFf "$RUN/done.txt" | grep -cE "^${coming%%-*}(-|$)")
+  [ $((waiting + parts)) -gt "$HUNT_GROUP" ]
+}
+
+# The hunt for every ticket in unhunted.txt. They stay there until it has passed
+group_hunt() {
+  local own=$START
+  HUNT=$(tr '\n' ' ' < "$RUN/unhunted.txt" | sed 's/ $//')
+  START=$(cat "$RUN/start-of-${HUNT%% *}")
+  review_and_gate
+  : > "$RUN/unhunted.txt"
+  START=$own HUNT=$ITEM
+}
+
 review_and_gate() {
   if is_test_group "$ITEM"; then
     session tests.md "$RUN/results/$ITEM.txt" tests solid-code
@@ -281,6 +316,12 @@ review_and_gate() {
 
 while [ "$LEFT" -gt 0 ]; do
   ITEM=$(next)
+  if [ -z "$ITEM" ] && [ ! -e "$RUN/must-test" ] && [ -s "$RUN/unhunted.txt" ]; then # Tickets were taken off the list meanwhile
+    ITEM=$(tail -1 "$RUN/unhunted.txt") BRANCH=$(git -C "$BUILD" branch --show-current) GROUP= AGAIN= LEFT=1
+    START=$(cat "$RUN/start-of-$ITEM")
+    group_hunt
+    break
+  fi
   if [ -z "$ITEM" ] && [ -e "$RUN/must-test" ]; then
     ITEM=$(ls -1t "$RUN"/gate-* 2>/dev/null | head -1 | sed 's|.*/gate-||')
     [ -n "$ITEM" ] || ITEM=$(tail -1 "$RUN/done.txt" 2>/dev/null)
@@ -288,16 +329,16 @@ while [ "$LEFT" -gt 0 ]; do
     BRANCH=$(git -C "$BUILD" branch --show-current)
     GROUP=$(items | awk -v me="$ITEM" '$0==me{print g; exit} /^TESTS/{g=""; next} {g=g " #" $0}')
     START=$(cat "$RUN/start-of-$ITEM")
-    AGAIN=yes
-    review_and_gate
+    AGAIN=yes HUNT=$ITEM
+    if [ -s "$RUN/unhunted.txt" ]; then group_hunt; else review_and_gate; fi
     LEFT=$((LEFT - 1))
     ITEM=
     continue
   fi
   [ -n "$ITEM" ] || { say "All tickets in the list are done."; break; }
-  [ -e "$RUN/stop" ] && { rm -f "$RUN/stop"; say "Stopped as you asked. Next: $ITEM"; ITEM=; break; }
+  [ -e "$RUN/stop" ] && { rm -f "$RUN/stop"; say "Stopped as you asked. Next: $ITEM$([ -s "$RUN/unhunted.txt" ] && echo ". Not hunted yet: $(tr '\n' ' ' < "$RUN/unhunted.txt")")"; ITEM=; break; }
 
-  BRANCH=$(branch_for "$ITEM")
+  BRANCH=$(branch_for "$ITEM") HUNT=$ITEM WAITS=
   # The tickets since the TESTS line before this one
   GROUP=$(items | awk -v me="$ITEM" '$0==me{print g; exit} /^TESTS/{g=""; next} {g=g " #" $0}')
 
@@ -329,13 +370,24 @@ while [ "$LEFT" -gt 0 ]; do
       echo "$STATE" > "$RUN/built-$ITEM"
     fi
     # Nothing to hunt in when a ticket changed no code
-    [ "$(git -C "$BUILD" rev-parse HEAD)" = "$START" ] || review_and_gate
+    changed=; [ "$(git -C "$BUILD" rev-parse HEAD)" = "$START" ] || changed=yes
+    if [ "$HUNT_GROUP" -le 1 ] && [ ! -s "$RUN/unhunted.txt" ]; then
+      [ -z "$changed" ] || review_and_gate
+    else
+      [ -z "$changed" ] || grep -qxF "$ITEM" "$RUN/unhunted.txt" || echo "$ITEM" >> "$RUN/unhunted.txt"
+      if [ ! -s "$RUN/unhunted.txt" ]; then :
+      elif hunt_now; then group_hunt
+      elif [ -z "$changed" ]; then :
+      elif code_check; then WAITS=yes; rm -f "$RUN/gate-$ITEM"
+      else AGAIN=yes; group_hunt; fi # Refused: repaired now, not after the next tickets
+    fi
   fi
 
   echo "$ITEM" >> "$RUN/done.txt"
   journal "**done** on \`$BRANCH\`, $(git -C "$BUILD" rev-list --count "$START"..HEAD) commits, last $(git -C "$BUILD" rev-parse --short HEAD)"
+  [ -z "$WAITS" ] || journal "its bug hunt and tests come together with the next tickets. Waiting: $(tr '\n' ' ' < "$RUN/unhunted.txt")"
   LEFT=$((LEFT - 1))
-  say "$ITEM: done. $(grep -c . "$RUN/done.txt") of $(items | grep -c .)"
+  say "$ITEM: $([ -n "$WAITS" ] && echo "built, bug hunt later" || echo done). $(grep -c . "$RUN/done.txt") of $(items | grep -c .)"
   ITEM=
 done
 

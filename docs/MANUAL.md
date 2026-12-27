@@ -62,6 +62,7 @@ This makes the folder `.pipeline` (private, git ignores it) and puts the two ski
 | `CHECKS` | Fast checks after each session | `('npx tsc --noEmit')` |
 | `CODE_PATHS` | Where the code is | `(src)` |
 | `RISKY` | Files where a mistake hurts a client (extended regex) | `'payment\|auth\|^src/models/'` |
+| `HUNT_GROUP` | So many tickets share one bug hunt and its tests (1: each has its own). The parts of one ticket stay together when they fit, and a `TESTS` line ends a group | `5` |
 | `WORKFLOW` | Name of the test workflow on GitHub | `Tests` |
 
 Write into `.pipeline/rules.md` what Claude must know: how to start test services, what it must never touch. In `.claude/skills/solid-code/SKILL.md`, fill in the table "Owners" when you can.

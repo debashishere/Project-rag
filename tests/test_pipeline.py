@@ -97,6 +97,48 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('before #2', '\n'.join(self.lines('prompt-hunt-2')))
         self.assertEqual(self.done(), ['1', '2', '3'])
 
+    def test_one_hunt_covers_a_group_of_tickets(self):
+        self.queue('1-01', '1-02', '2', '3-01', '3-02', 'TESTS-1', '4')
+        fake = '1-01:build:risky 1-02:build:risky'
+        self.assertEqual(self.run_pipeline('run', HUNT_GROUP='4', FAKE=fake), 0, self.out)
+        # 3 has two parts and does not fit any more, so it is not cut. A TESTS line ends a group too
+        self.assertEqual([c for c in self.lines('calls') if c != 'test run'],
+                         ['build 1-01', 'build 1-02', 'build 2', 'hunt 2', 'build 3-01', 'build 3-02', 'hunt 3-02', 'build TESTS-1', 'build 4', 'hunt 4'])
+        self.assertEqual(self.done(), ['1-01', '1-02', '2', '3-01', '3-02', 'TESTS-1', '4'])
+        told = '\n'.join(self.lines('prompt-hunt-2'))
+        self.assertIn('not hunted yet: 1-01 1-02 2.', told)
+        self.assertIn(self.sh('git rev-parse main').strip() + '..HEAD', told)  # From the start of the first one
+        self.assertNotIn('covers several tickets', '\n'.join(self.lines('prompt-hunt-4')))
+
+    def test_a_group_is_tested_at_once_when_its_first_ticket_was_risky(self):
+        self.queue('1', '2', '3')
+        self.assertEqual(self.run_pipeline('run', HUNT_GROUP='2', FAKE='1:build:risky'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'build 2', 'hunt 2', 'build 3', 'hunt 3', 'test run', 'test run'])
+
+    def test_a_group_survives_a_crash_a_stop_and_a_shorter_list(self):
+        self.queue('1', '2', '3')
+        self.assertEqual(self.run_pipeline('run', HUNT_GROUP='3', FAKE='2:build:crash'), 1)
+        self.assertEqual(self.run_pipeline('run', HUNT_GROUP='3', FAKE='3:hunt:crash'), 1)
+        self.assertEqual(self.done(), ['1', '2'])
+        self.assertEqual(self.run_pipeline('status'), 0)
+        self.assertIn('no hunt yet 1', self.out)
+        self.queue('1', '2')  # 3 was taken off, but the hunt still comes
+        self.assertEqual(self.run_pipeline('run', HUNT_GROUP='3'), 0, self.out)
+        self.assertEqual(self.lines('calls')[-2:], ['hunt 3', 'test run'])
+        self.assertIn('not hunted yet: 1 2 3.', '\n'.join(self.lines('prompt-hunt-3')))
+        self.assertEqual((self.main / '.pipeline/unhunted.txt').read_text(), '')
+
+    def test_a_refused_code_check_does_not_wait_for_the_group(self):
+        self.queue('1', '2', '3')
+        self.run_pipeline('run', HUNT_GROUP='3', FAKE='1:build:todo')
+        self.assertEqual(self.lines('calls')[:2], ['build 1', 'hunt 1'])
+        self.assertIn('Left-over', '\n'.join(self.lines('prompt-hunt-1')))
+
+    def test_the_last_ticket_without_code_does_not_leave_the_group_unhunted(self):
+        self.queue('1', '2')
+        self.assertEqual(self.run_pipeline('run', HUNT_GROUP='3', FAKE='2:build:nocode'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'build 2', 'hunt 2', 'test run'])
+
     def test_an_old_branch_named_test_does_not_stop_a_test_group(self):
         self.sh('git branch test')
         self.queue('1', 'TESTS-1')

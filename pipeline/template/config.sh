@@ -27,5 +27,9 @@ RISKY=''
 # So many safe tickets are tested together
 BUNDLE=3
 
+# So many tickets that follow each other share one bug hunt. 1: each ticket gets its own.
+# More saves time and usage; a bug is found later, so keep it small
+HUNT_GROUP=1
+
 # The name of the test workflow on GitHub (its line "name:")
 WORKFLOW=Tests
