@@ -31,7 +31,8 @@ BUNDLE=3
 # More saves time and usage; a bug is found later, so keep it small
 HUNT_GROUP=1
 
-# Which CLI runs each session: claude or agy (Antigravity). Optional MODEL picks a model for agy
+# Which CLI runs each session: claude, agy (Antigravity), or auto: Claude until CLAUDE_UNTIL percent (90) of its limit
+# are used, then Antigravity until the limit is new. Optional MODEL picks a model for agy
 ENGINE=claude
 MODEL=''
 

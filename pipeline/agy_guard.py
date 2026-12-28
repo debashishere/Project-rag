@@ -14,7 +14,9 @@ except Exception:
     read_guard = None
 
 FORBIDDEN_ISSUE_ACTIONS = frozenset({'create', 'edit', 'close', 'comment'})
-WRAPPER_CMDS = frozenset({'env', 'sudo', 'command', 'exec', 'nohup', 'time'})
+WRAPPER_CMDS = frozenset({'env', 'sudo', 'command', 'exec', 'nohup', 'time', 'xargs', 'nice', 'caffeinate'})
+KEYWORDS = frozenset({'if', 'then', 'elif', 'else', 'while', 'until', 'do', '{', '!'})
+GH_READS = frozenset({'view', 'list', 'status', 'diff', 'watch', 'download'})
 SHELL_CMDS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh'})
 GIT_VALUE_OPTS = frozenset({'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env'})
 GH_VALUE_OPTS = frozenset({'-R', '--repo', '--hostname', '-h'})
@@ -56,6 +58,9 @@ def _skip_wrappers(words):
     i = 0
     while i < len(words):
         w = words[i]
+        if w in KEYWORDS:
+            i += 1
+            continue
         if '=' in w and not w.startswith('-') and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', w):
             i += 1
             continue
@@ -97,6 +102,8 @@ def _check_segment_words(words):
             if re.match(r'^-[a-z]*c[a-z]*$', w) and idx + 1 < len(words):
                 return check_forbidden(words[idx + 1])
         return None
+    if cmd == 'eval':
+        return check_forbidden(' '.join(words[1:]))
     if cmd == 'git':
         rest = _skip_opts(words, GIT_VALUE_OPTS)
         if rest and rest[0] in ('push', 'merge'):
@@ -107,6 +114,12 @@ def _check_segment_words(words):
             return 'Pipeline lock: gh pr is forbidden'
         if len(rest) >= 2 and rest[0] == 'issue' and rest[1] in FORBIDDEN_ISSUE_ACTIONS:
             return f'Pipeline lock: gh issue {rest[1]} is forbidden'
+        # Everything else on GitHub may only be read
+        if rest and rest[0] == 'api':
+            if any(re.match(r'^(-X|--method|-f|-F|--field|--raw-field|--input)', w) for w in rest):
+                return 'Pipeline lock: gh api may only read'
+        elif rest and rest[0] not in ('search', 'help', 'version') and (len(rest) < 2 or rest[1] not in GH_READS):
+            return f'Pipeline lock: gh {" ".join(rest[:2])} is forbidden'
     return None
 
 

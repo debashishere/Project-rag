@@ -40,6 +40,35 @@ case "$1 $2" in
 esac
 '''
 
+AGY = r'''#!/bin/bash
+prompt=
+printf '%s\n' "$@" >> "$T/agy-flags"
+for a in "$@"; do
+  case "$a" in -p=*) prompt=${a#-p=} ;; esac
+done
+result=$(echo "$prompt" | grep -oE '/[^ ]*/results/[A-Za-z0-9-]+\.txt' | head -1)
+kind=build skill=solid-code; case $result in *-hunt.txt) kind=hunt skill=bug-hunt ;; esac
+n=$(basename "$result" .txt); n=${n%-hunt}
+echo "agy-$kind $n" >> "$T/calls"; echo "$prompt" > "$T/agy-prompt-$kind-$n"
+does=$(echo " $FAKE " | grep -oE " $n:$kind:[a-z]+" | cut -d: -f3)
+echo '{"event":"init","conversation_id":"c1","init":{"model":"gemini-helium-high","permission_mode":"always-proceed"}}'
+echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":100000,"cache_read_tokens":50000}}}'
+if [ "$does" = deniedskill ]; then
+  echo '{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":".claude/skills/'$skill'/SKILL.md"},"error":{"message":"denied"}}}}'
+elif [ "$does" != unskilled ]; then
+  echo '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":".claude/skills/'$skill'/SKILL.md"},"output":"10 lines"}}}'
+fi
+echo '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":20000,"cache_read_tokens":30000}}}'
+if [ "$does" = statuserr ]; then
+  echo '{"event":"result","result":{"conversation_id":"c1","status":"ERROR","error":"Individual quota reached","duration_seconds":10,"num_turns":1,"usage":{"input_tokens":100,"cache_read_tokens":0}}}'
+  exit 0
+fi
+echo "// $kind $n" >> src/page.js; git add -A; git commit -qm "$kind $n"
+{ echo DONE
+  [ $kind = hunt ] && echo "Risk: low" && printf '%s: tried\n' Stranger Twice Halfway Edges Clock Untrue Before; } > "$result"
+echo '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"DONE\n","duration_seconds":60,"num_turns":1,"usage":{"input_tokens":120000,"cache_read_tokens":80000}}}'
+'''
+
 
 class PipelineTest(unittest.TestCase):
     def setUp(self):
@@ -138,6 +167,62 @@ class PipelineTest(unittest.TestCase):
         self.queue('1', '2')
         self.assertEqual(self.run_pipeline('run', HUNT_GROUP='3', FAKE='2:build:nocode'), 0, self.out)
         self.assertEqual(self.lines('calls'), ['build 1', 'build 2', 'hunt 2', 'test run'])
+
+    def limited_claude(self, used, code):
+        """Claude reports that $used of its limit is gone, new in an hour. With code 1 it is cut off in the middle"""
+        (self.t / 'bin/agy').write_text(AGY)
+        (self.t / 'bin/agy').chmod(0o755)
+        claude = self.t / 'bin/claude'
+        event = json.dumps({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected' if code else 'allowed_warning', 'unifiedWindows': {
+            'five_hour': {'utilization': used, 'resetsAt': int(time.time()) + 3600, 'status': 'rejected' if code else 'allowed'}, 'seven_day': {'utilization': 0.2, 'resetsAt': int(time.time()) + 90000, 'status': 'allowed'}}}})
+        cut = "echo half > src/half.js; echo cut >> \"$T/calls\"; exit 1\n" if code else ''
+        claude.write_text(CLAUDE.replace('\n', f"\necho '{event}'\n{cut}", 1))
+
+    def test_antigravity_continues_when_the_claude_limit_ends_a_session(self):
+        self.limited_claude(1, 1)
+        self.queue('1', '2')
+        self.assertEqual(self.run_pipeline('run', ENGINE='auto'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['cut', 'agy-build 1', 'agy-hunt 1', 'agy-build 2', 'agy-hunt 2', 'test run'])
+        self.assertIn('did not finish', '\n'.join(self.lines('agy-prompt-build-1')))
+        (self.main / '.pipeline/claude-limit').write_text('1')  # The limit is new again
+        (self.t / 'bin/claude').write_text(CLAUDE)
+        self.queue('1', '2', '3')
+        self.assertEqual(self.run_pipeline('run', ENGINE='auto'), 0, self.out)
+        self.assertEqual(self.lines('calls')[-3:], ['build 3', 'hunt 3', 'test run'])
+
+    def test_antigravity_takes_the_next_session_when_the_claude_limit_is_nearly_used(self):
+        self.limited_claude(0.93, 0)
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run', ENGINE='auto'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['build 1', 'agy-hunt 1', 'test run'])
+
+    def test_claude_alone_waits_at_its_limit_and_other_errors_do_not_switch(self):
+        self.limited_claude(1, 1)
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run', ENGINE='claude'), 1)
+        self.assertEqual(self.lines('calls'), ['cut'])
+        self.setUp()
+        self.limited_claude(0.2, 0)
+        self.queue('1')
+        self.assertEqual(self.run_pipeline('run', ENGINE='auto', FAKE='1:build:crash'), 1)
+        self.assertEqual(self.lines('calls'), ['build 1'])
+
+    def test_a_hunt_that_was_cut_off_goes_on_and_does_not_wait_for_the_group(self):
+        self.queue('1', '2')
+        self.assertEqual(self.run_pipeline('run', FAKE='1:hunt:crash'), 1)
+        (self.t / 'shop-build/src/half.js').write_text('// half a repair\n')  # The next hunt saves it
+        self.assertEqual(self.run_pipeline('run', HUNT_GROUP='5'), 0, self.out)
+        self.assertEqual(self.lines('calls')[:4], ['build 1', 'hunt 1', 'hunt 1', 'build 2'])
+
+    def test_the_antigravity_lock_has_no_simple_way_around(self):
+        import sys
+        sys.path.insert(0, str(KIT))
+        from agy_guard import check_forbidden
+        for command in ('if true; then git push; fi', 'for i in 1; do git push; done', '{ git push; }', '! git push', 'eval "git push"', 'echo a | xargs git push',
+                        'gh api -X POST repos/a/b/issues', 'gh issue delete 3', 'gh repo delete x', 'gh workflow run tests'):
+            self.assertTrue(check_forbidden(command), command)
+        for command in ('git status', 'git merge-base a b', 'gh issue view 3', 'gh run list', 'gh api repos/a/b', 'if git diff; then echo push; fi'):
+            self.assertIsNone(check_forbidden(command), command)
 
     def test_an_old_branch_named_test_does_not_stop_a_test_group(self):
         self.sh('git branch test')
@@ -448,35 +533,7 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn('**search problem**', (self.main / '.pipeline/JOURNAL.md').read_text())
 
     def test_agy_engine_runs_with_real_stream_json_and_guard(self):
-        agy = r'''#!/bin/bash
-prompt=
-printf '%s\n' "$@" >> "$T/agy-flags"
-for a in "$@"; do
-  case "$a" in -p=*) prompt=${a#-p=} ;; esac
-done
-result=$(echo "$prompt" | grep -oE '/[^ ]*/results/[A-Za-z0-9-]+\.txt' | head -1)
-kind=build skill=solid-code; case $result in *-hunt.txt) kind=hunt skill=bug-hunt ;; esac
-n=$(basename "$result" .txt); n=${n%-hunt}
-echo "agy-$kind $n" >> "$T/calls"; echo "$prompt" > "$T/agy-prompt-$kind-$n"
-does=$(echo " $FAKE " | grep -oE " $n:$kind:[a-z]+" | cut -d: -f3)
-echo '{"event":"init","conversation_id":"c1","init":{"model":"gemini-helium-high","permission_mode":"always-proceed"}}'
-echo '{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":100000,"cache_read_tokens":50000}}}'
-if [ "$does" = deniedskill ]; then
-  echo '{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":".claude/skills/'$skill'/SKILL.md"},"error":{"message":"denied"}}}}'
-elif [ "$does" != unskilled ]; then
-  echo '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":".claude/skills/'$skill'/SKILL.md"},"output":"10 lines"}}}'
-fi
-echo '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":20000,"cache_read_tokens":30000}}}'
-if [ "$does" = statuserr ]; then
-  echo '{"event":"result","result":{"conversation_id":"c1","status":"ERROR","error":"Individual quota reached","duration_seconds":10,"num_turns":1,"usage":{"input_tokens":100,"cache_read_tokens":0}}}'
-  exit 0
-fi
-echo "// $kind $n" >> src/page.js; git add -A; git commit -qm "$kind $n"
-{ echo DONE
-  [ $kind = hunt ] && echo "Risk: low" && printf '%s: tried\n' Stranger Twice Halfway Edges Clock Untrue Before; } > "$result"
-echo '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"DONE\n","duration_seconds":60,"num_turns":1,"usage":{"input_tokens":120000,"cache_read_tokens":80000}}}'
-'''
-        (self.t / 'bin/agy').write_text(agy)
+        (self.t / 'bin/agy').write_text(AGY)
         (self.t / 'bin/agy').chmod(0o755)
         self.queue('1')
         self.assertEqual(self.run_pipeline('run', ENGINE='agy', MODEL='gemini-helium-high'), 0, self.out)
@@ -499,7 +556,7 @@ echo '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","res
         for does, reason in (('unskilled', 'was not loaded'), ('deniedskill', 'was not loaded'), ('statuserr', 'ended with an error')):
             with self.subTest(does):
                 self.setUp()
-                (self.t / 'bin/agy').write_text(agy)
+                (self.t / 'bin/agy').write_text(AGY)
                 (self.t / 'bin/agy').chmod(0o755)
                 self.queue('1')
                 self.assertEqual(self.run_pipeline('run', ENGINE='agy', MODEL='gemini-helium-high', FAKE=f'1:build:{does}'), 1)

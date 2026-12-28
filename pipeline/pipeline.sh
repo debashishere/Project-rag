@@ -43,11 +43,40 @@ ENGINE=${ENGINE:-claude} MODEL=${MODEL:-}
 BRANCHES=${BRANCHES:-feat/ticket-} NOTES=${NOTES:-$RUN} RAG_SETTINGS=${RAG_SETTINGS:-$RUN/rag.json} PACK_TOKENS=${PACK_TOKENS:-8000} TASK_CMD=${TASK_CMD:-}
 . "$RUN/config.sh" || { echo "$RUN/config.sh has an error"; exit 2; }
 export TEST_FILES WORKFLOW
-case $ENGINE in
-  claude) CLAUDE=${CLAUDE_BIN:-claude} ENGINE_NAME=Claude ;;
-  agy) AGY=${AGY_BIN:-agy} ENGINE_NAME="Antigravity${MODEL:+ ($MODEL)}" ;;
-  *) echo "Unknown ENGINE '$ENGINE' in $RUN/config.sh (use claude or agy)"; exit 2 ;;
-esac
+case $ENGINE in claude|agy|auto) ;; *) echo "Unknown ENGINE '$ENGINE' in $RUN/config.sh (use claude, agy or auto)"; exit 2 ;; esac
+CLAUDE=${CLAUDE_BIN:-claude} AGY=${AGY_BIN:-agy} CHOSEN=$ENGINE CLAUDE_UNTIL=${CLAUDE_UNTIL:-90}
+# auto: Claude, and Antigravity while the Claude limit is used up. $RUN/claude-limit holds the time when it is new
+pick_engine() {
+  if [ "$CHOSEN" = auto ]; then
+    ENGINE=claude
+    [ "$(cat "$RUN/claude-limit" 2>/dev/null || echo 0)" -gt "$(date +%s)" ] && ENGINE=agy
+  fi
+  [ "$ENGINE" = agy ] && ENGINE_NAME="Antigravity${MODEL:+ ($MODEL)}" || ENGINE_NAME=Claude
+}
+# Reads the log $1 of a Claude session. True when the limit is reached or $CLAUDE_UNTIL percent of it are used
+claude_limit() {
+  [ "$CHOSEN" = auto ] && [ "$ENGINE" = claude ] || return 1
+  python3 - "$1" "$CLAUDE_UNTIL" > "$RUN/claude-limit.new" <<'PY' || { rm -f "$RUN/claude-limit.new"; return 1; }
+import json, re, sys, time
+info, last = {}, {}
+for line in open(sys.argv[1], errors='replace'):
+    try: d = json.loads(line)
+    except ValueError: continue
+    if not isinstance(d, dict): continue
+    if d.get('type') == 'rate_limit_event': info = d.get('rate_limit_info') or {}
+    if d.get('type') == 'result': last = d
+windows = info.get('unifiedWindows') or {info.get('rateLimitType'): info}
+full = [w for w in windows.values() if w.get('status') == 'rejected' or (w.get('utilization') or 0) * 100 >= float(sys.argv[2])]
+resets = [int(w['resetsAt']) for w in full if (w.get('resetsAt') or 0) > time.time()]
+if resets: print(max(resets) + 60)
+elif last.get('is_error') and re.search(r'hit your .*limit|usage limit', str(last.get('result'))): print(int(time.time()) + 1800)
+else: sys.exit(1)
+PY
+  mv "$RUN/claude-limit.new" "$RUN/claude-limit"
+  local why; why="the Claude limit is nearly or fully used. Antigravity goes on until $(date -r "$(cat "$RUN/claude-limit")" '+%d %b %H:%M' 2>/dev/null || date -d "@$(cat "$RUN/claude-limit")" '+%d %b %H:%M')"
+  journal "$why"; say "$ITEM: $why"
+}
+pick_engine
 # Long code files are not printed whole, see read_guard.py (and agy_guard.py adds git/gh locks for agy)
 GUARD=$(python3 -c 'import json, shlex, sys; print(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash|Read", "hooks": [{"type": "command", "command": "python3 " + shlex.quote(sys.argv[1])}]}]}}))' "$KIT/read_guard.py")
 AGY_GUARD_DIR=$RUN/agy-guard
@@ -257,6 +286,7 @@ PY
 # One new Claude. $1 instructions, $2 result file, $3 what it does, $4 skill, [$5 changed_from], [$6 required words]
 session() {
   local template=$1 RESULT=$2 what=$3 skill=$4 changed_from=${5:-} required_words=${6:-} prompt code extra=
+  pick_engine
   LOG=$RUN/logs/$(basename "$RESULT" .txt)-$(date +%m%d-%H%M%S).log
   [ -f "$RESULT" ] && mv "$RESULT" "$RESULT.before"
   if [ -n "$AGAIN" ]; then
@@ -308,6 +338,7 @@ To find where something is done, ask in a short sentence before you use grep: \`
     ) > "$LOG" 2>&1
     code=$?
     rm -f "$RUN/lock/session"
+    if [ $code -ne 0 ] && claude_limit "$LOG"; then AGAIN=yes; session "$@"; return; fi # The same work, continued by Antigravity
     [ $code -eq 0 ] || { last_words "$LOG"; stop_with "$ITEM: Claude ended with an error ($code). Usage limit or network? Log: $LOG"; }
   fi
   [ -s "$RESULT" ] || { last_words "$LOG"; stop_with "$ITEM: no result was written. Log: $LOG"; }
@@ -329,6 +360,7 @@ To find where something is done, ask in a short sentence before you use grep: \`
   [ -z "$failed" ] || stop_with "$ITEM: this check fails:$failed Log: $LOG"
   journal "$what finished ($(cost "$LOG")$([ -s "$PACK" ] && echo ", with a context pack"))"
   add_result
+  claude_limit "$LOG" # The next session starts with Antigravity and is not cut off in the middle
   AGAIN=
 }
 
@@ -403,6 +435,7 @@ must_test() {
 hunt_now() {
   local waiting parts coming
   [ -e "$RUN/must-test" ] && return 0 # A repair does not wait
+  [ -n "$AGAIN" ] && [ -n "$(git -C "$BUILD" status --porcelain)" ] && return 0 # A hunt that was cut off left unsaved work
   coming=$(items | grep -vxFf "$RUN/done.txt" | grep -vxF "$ITEM" | head -1)
   [ "$LEFT" -eq 1 ] || [ -z "$coming" ] || is_test_group "$coming" && return 0
   waiting=$(grep -c . "$RUN/unhunted.txt")
