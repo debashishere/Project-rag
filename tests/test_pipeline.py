@@ -191,9 +191,11 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.lines('calls')[-3:], ['build 3', 'hunt 3', 'test run'])
 
     def test_antigravity_takes_the_next_session_when_the_claude_limit_is_nearly_used(self):
-        self.limited_claude(0.93, 0)
+        self.limited_claude(0.55, 0)
         self.queue('1')
-        self.assertEqual(self.run_pipeline('run', ENGINE='auto'), 0, self.out)
+        self.assertEqual(self.run_pipeline('run', ENGINE='auto', CLAUDE_UNTIL='50', NOTIFY='echo "$1" >> "$T/told"'), 0, self.out)
+        self.assertEqual(len(self.lines('told')), 1)
+        self.assertIn('Antigravity goes on until', self.lines('told')[0])
         self.assertEqual(self.lines('calls'), ['build 1', 'agy-hunt 1', 'test run'])
 
     def test_claude_alone_waits_at_its_limit_and_other_errors_do_not_switch(self):

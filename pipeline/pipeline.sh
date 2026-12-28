@@ -75,6 +75,7 @@ PY
   mv "$RUN/claude-limit.new" "$RUN/claude-limit"
   local why; why="the Claude limit is nearly or fully used. Antigravity goes on until $(date -r "$(cat "$RUN/claude-limit")" '+%d %b %H:%M' 2>/dev/null || date -d "@$(cat "$RUN/claude-limit")" '+%d %b %H:%M')"
   journal "$why"; say "$ITEM: $why"
+  [ -z "${NOTIFY:-}" ] || bash -c "$NOTIFY" _ "$ITEM: $why" >/dev/null 2>&1 || true
 }
 pick_engine
 # Long code files are not printed whole, see read_guard.py (and agy_guard.py adds git/gh locks for agy)
