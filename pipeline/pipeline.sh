@@ -46,10 +46,15 @@ export TEST_FILES WORKFLOW
 case $ENGINE in claude|agy|auto) ;; *) echo "Unknown ENGINE '$ENGINE' in $RUN/config.sh (use claude, agy or auto)"; exit 2 ;; esac
 CLAUDE=${CLAUDE_BIN:-claude} AGY=${AGY_BIN:-agy} CHOSEN=$ENGINE CLAUDE_UNTIL=${CLAUDE_UNTIL:-90}
 # auto: Claude, and Antigravity while the Claude limit is used up. $RUN/claude-limit holds the time when it is new
-pick_engine() {
+limited() { [ "$(cat "$RUN/claude-limit" 2>/dev/null || echo 0)" -gt "$(date +%s)" ]; }
+# With CLAUDE_ONLY, Claude builds the tickets it matches and does every hunt and the tests. Antigravity builds the others
+split_work() { [ "$CHOSEN" = auto ] && [ -n "${CLAUDE_ONLY:-}" ]; }
+for_claude() { is_test_group "$1" || echo "$1" | grep -qE "^($CLAUDE_ONLY)$"; }
+pick_engine() { # [$1 what the session does]
   if [ "$CHOSEN" = auto ]; then
     ENGINE=claude
-    [ "$(cat "$RUN/claude-limit" 2>/dev/null || echo 0)" -gt "$(date +%s)" ] && ENGINE=agy
+    if limited; then ENGINE=agy
+    elif split_work && [ "${1:-}" = build ] && ! for_claude "$ITEM"; then ENGINE=agy; fi
   fi
   [ "$ENGINE" = agy ] && ENGINE_NAME="Antigravity${MODEL:+ ($MODEL)}" || ENGINE_NAME=Claude
 }
@@ -74,8 +79,22 @@ else: sys.exit(1)
 PY
   mv "$RUN/claude-limit.new" "$RUN/claude-limit"
   local why; why="the Claude limit is nearly or fully used. Antigravity goes on until $(date -r "$(cat "$RUN/claude-limit")" '+%d %b %H:%M' 2>/dev/null || date -d "@$(cat "$RUN/claude-limit")" '+%d %b %H:%M')"
+  split_work && why="$why. The tickets and hunts for Claude wait meanwhile"
   journal "$why"; say "$ITEM: $why"
   [ -z "${NOTIFY:-}" ] || bash -c "$NOTIFY" _ "$ITEM: $why" >/dev/null 2>&1 || true
+}
+# True when Claude has a new limit today, so its work can wait
+claude_soon() { split_work && limited && [ $(($(cat "$RUN/claude-limit") - $(date +%s))) -le 21600 ]; }
+# Work for Claude, when nothing simpler is left to do. Not for a limit of days: then Antigravity does it
+wait_for_claude() { # $1 what the session does
+  claude_soon && [ -z "$AGAIN" ] || return 0
+  [ "$1" != build ] || for_claude "$ITEM" || return 0
+  say "$ITEM: the $1 waits for the new Claude limit"
+  journal "the $1 waits for the new Claude limit"
+  while limited; do
+    [ ! -e "$RUN/stop" ] || { rm -f "$RUN/stop"; say "Stopped as you asked, before the $1 of $ITEM"; ITEM=; exit 0; }
+    sleep "${WAIT_STEP:-30}"
+  done
 }
 pick_engine
 # Long code files are not printed whole, see read_guard.py (and agy_guard.py adds git/gh locks for agy)
@@ -95,7 +114,24 @@ set_build_state() {
 }
 
 items() { tr -d '\r ' < "$RUN/queue.txt" | grep -E '^([0-9]+(-[0-9]+)?|TESTS[A-Za-z0-9-]*)$'; }
-next() { items | grep -vxFf "$RUN/done.txt" | head -1; }
+# The next ticket, [$1 not this one]. While Claude is at its limit, the first one for Antigravity that comes before the
+# next TESTS line and is no later part of a ticket that waits. A ticket that was begun always comes first
+next() {
+  local left item waiting=" " branch
+  left=$(items | grep -vxFf "$RUN/done.txt" | grep -vxF "${1:-none}")
+  if split_work; then
+    branch=$(git -C "$BUILD" branch --show-current 2>/dev/null)
+    for item in $left; do [ "$branch" = "$(branch_for "$item")" ] && [ -s "$RUN/start-of-$item" ] && { echo "$item"; return; }; done
+    if limited; then
+      for item in $left; do
+        is_test_group "$item" && break
+        if for_claude "$item"; then waiting="$waiting${item%%-*} "
+        else case $waiting in *" ${item%%-*} "*) ;; *) echo "$item"; return ;; esac; fi
+      done
+    fi
+  fi
+  echo "$left" | head -1
+}
 say() { echo "[$(date +%H:%M)] $*"; }
 ITEM=
 is_test_group() { case $1 in TESTS*) return 0 ;; *) return 1 ;; esac; }
@@ -287,7 +323,8 @@ PY
 # One new Claude. $1 instructions, $2 result file, $3 what it does, $4 skill, [$5 changed_from], [$6 required words]
 session() {
   local template=$1 RESULT=$2 what=$3 skill=$4 changed_from=${5:-} required_words=${6:-} prompt code extra=
-  pick_engine
+  wait_for_claude "$what"
+  pick_engine "$what"
   LOG=$RUN/logs/$(basename "$RESULT" .txt)-$(date +%m%d-%H%M%S).log
   [ -f "$RESULT" ] && mv "$RESULT" "$RESULT.before"
   if [ -n "$AGAIN" ]; then
@@ -437,8 +474,9 @@ hunt_now() {
   local waiting parts coming
   [ -e "$RUN/must-test" ] && return 0 # A repair does not wait
   [ -n "$AGAIN" ] && [ -n "$(git -C "$BUILD" status --porcelain)" ] && return 0 # A hunt that was cut off left unsaved work
-  coming=$(items | grep -vxFf "$RUN/done.txt" | grep -vxF "$ITEM" | head -1)
+  coming=$(next "$ITEM")
   [ "$LEFT" -eq 1 ] || [ -z "$coming" ] || is_test_group "$coming" && return 0
+  split_work && limited && ! for_claude "$coming" && return 1 # Claude hunts later, Antigravity goes on building
   waiting=$(grep -c . "$RUN/unhunted.txt")
   [ "$waiting" -ge "$HUNT_GROUP" ] && return 0
   [ "${coming%%-*}" = "${ITEM%%-*}" ] && return 1
@@ -452,7 +490,8 @@ group_hunt() {
   HUNT=$(tr '\n' ' ' < "$RUN/unhunted.txt" | sed 's/ $//')
   START=$(cat "$RUN/start-of-${HUNT%% *}")
   review_and_gate
-  : > "$RUN/unhunted.txt"
+  # A repair by Antigravity does not replace the hunt by Claude
+  if [ "$ENGINE" = agy ] && claude_soon; then journal "Claude still hunts in: $HUNT"; else : > "$RUN/unhunted.txt"; fi
   START=$own HUNT=$ITEM
 }
 

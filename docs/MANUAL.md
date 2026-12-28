@@ -63,6 +63,7 @@ This makes the folder `.pipeline` (private, git ignores it) and puts the two ski
 | `CODE_PATHS` | Where the code is | `(src)` |
 | `RISKY` | Files where a mistake hurts a client (extended regex) | `'payment\|auth\|^src/models/'` |
 | `HUNT_GROUP` | So many tickets share one bug hunt and its tests (1: each has its own). The parts of one ticket stay together when they fit, and a `TESTS` line ends a group | `5` |
+| `CLAUDE_ONLY` | Only with `ENGINE=auto`: the tickets that only Claude builds, for example money and access. Claude also does every bug hunt and the tests; Antigravity builds the others. At the Claude limit, the simple tickets go first. A limit of more than six hours does not stop the work | `12\|40-.*` |
 | `WORKFLOW` | Name of the test workflow on GitHub | `Tests` |
 
 Write into `.pipeline/rules.md` what Claude must know: how to start test services, what it must never touch. In `.claude/skills/solid-code/SKILL.md`, fill in the table "Owners" when you can.

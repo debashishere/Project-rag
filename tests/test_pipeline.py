@@ -63,6 +63,8 @@ if [ "$does" = statuserr ]; then
   echo '{"event":"result","result":{"conversation_id":"c1","status":"ERROR","error":"Individual quota reached","duration_seconds":10,"num_turns":1,"usage":{"input_tokens":100,"cache_read_tokens":0}}}'
   exit 0
 fi
+[ "$does" = todo ] && [ ! -e "$T/did-todo" ] && { touch "$T/did-todo"; echo '// TODO later' >> src/page.js; }
+[ $kind = hunt ] && sed -i.bak '/TODO/d' src/page.js && rm -f src/page.js.bak
 echo "// $kind $n" >> src/page.js; git add -A; git commit -qm "$kind $n"
 { echo DONE
   [ $kind = hunt ] && echo "Risk: low" && printf '%s: tried\n' Stranger Twice Halfway Edges Clock Untrue Before; } > "$result"
@@ -197,6 +199,45 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(len(self.lines('told')), 1)
         self.assertIn('Antigravity goes on until', self.lines('told')[0])
         self.assertEqual(self.lines('calls'), ['build 1', 'agy-hunt 1', 'test run'])
+
+    def test_claude_builds_its_own_tickets_and_hunts_and_antigravity_builds_the_others(self):
+        self.limited_claude(0.1, 0)
+        self.queue('1', '2', '3')
+        self.assertEqual(self.run_pipeline('run', ENGINE='auto', CLAUDE_ONLY='2|9-.*', HUNT_GROUP='3'), 0, self.out)
+        self.assertEqual(self.lines('calls'), ['agy-build 1', 'build 2', 'agy-build 3', 'hunt 3', 'test run'])
+
+    def test_at_the_limit_the_simple_tickets_go_first_and_the_work_for_claude_waits(self):
+        self.limited_claude(0.1, 0)
+        self.queue('1', '2-01', '2-02', '3', '4', 'TESTS-1', '5')
+        (self.main / '.pipeline/claude-limit').write_text(str(int(time.time()) + 12))
+        self.assertEqual(self.run_pipeline('run', '6', ENGINE='auto', CLAUDE_ONLY='1|2-01', HUNT_GROUP='2', WAIT_STEP='1'), 0, self.out)
+        calls = [c for c in self.lines('calls') if c != 'test run']
+        # 2-02 needs its first part, so it waits too. Nothing but Claude touches 1, 2-01, the hunts and the tests
+        self.assertEqual(calls[:2], ['agy-build 3', 'agy-build 4'])
+        self.assertEqual([c for c in calls if 'build' in c], ['agy-build 3', 'agy-build 4', 'build 1', 'build 2-01', 'agy-build 2-02', 'build TESTS-1'])
+        self.assertFalse([c for c in calls if c.startswith('agy-hunt')])
+        self.assertIn('waits for the new Claude limit', self.out)
+        self.assertEqual((self.main / '.pipeline/unhunted.txt').read_text(), '')
+
+    def test_a_repair_by_antigravity_does_not_replace_the_hunt_by_claude(self):
+        self.limited_claude(0.1, 0)
+        self.queue('1', '2')
+        (self.main / '.pipeline/claude-limit').write_text(str(int(time.time()) + 15))
+        self.assertEqual(self.run_pipeline('run', ENGINE='auto', CLAUDE_ONLY='9', HUNT_GROUP='5', WAIT_STEP='1', FAKE='1:build:todo'), 0, self.out)
+        self.assertEqual([c for c in self.lines('calls') if c != 'test run'], ['agy-build 1', 'agy-hunt 1', 'agy-build 2', 'hunt 2'])
+        self.assertIn('not hunted yet: 1 2.', '\n'.join(self.lines('prompt-hunt-2')))
+
+    def test_a_begun_ticket_goes_on_first_and_a_limit_of_days_does_not_stop_the_work(self):
+        self.limited_claude(0.1, 0)
+        self.queue('1', '2')
+        (self.main / '.pipeline/claude-limit').write_text(str(int(time.time()) + 3600))
+        self.assertEqual(self.run_pipeline('run', '1', ENGINE='auto', CLAUDE_ONLY='1', FAKE='2:build:statuserr'), 1)
+        (self.main / '.pipeline/claude-limit').write_text('1')
+        self.assertEqual(self.run_pipeline('run', '1', ENGINE='auto', CLAUDE_ONLY='1'), 0, self.out)
+        self.assertEqual(self.done(), ['2'])
+        (self.main / '.pipeline/claude-limit').write_text(str(int(time.time()) + 200000))
+        self.assertEqual(self.run_pipeline('run', ENGINE='auto', CLAUDE_ONLY='1'), 0, self.out)
+        self.assertEqual(self.lines('calls')[-3:-1], ['agy-build 1', 'agy-hunt 1'])
 
     def test_claude_alone_waits_at_its_limit_and_other_errors_do_not_switch(self):
         self.limited_claude(1, 1)

@@ -34,6 +34,8 @@ HUNT_GROUP=1
 # Which CLI runs each session: claude, agy (Antigravity), or auto: Claude until CLAUDE_UNTIL percent (90) of its limit
 # are used, then Antigravity until the limit is new. Optional MODEL picks a model for agy
 ENGINE=claude
+# With auto: the tickets that only Claude builds. It also does every bug hunt and the tests, Antigravity builds the others
+#CLAUDE_ONLY='12|40-.*'
 MODEL=''
 # A command that tells you when auto changes to Antigravity; $1 is the message
 # NOTIFY='osascript -e "on run a" -e "display notification (item 1 of a) with title \"Pipeline\" sound name \"Glass\"" -e "end run" "$1"'
