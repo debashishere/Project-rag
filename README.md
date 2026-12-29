@@ -1,4 +1,4 @@
-# project-rag
+# Project-Rag
 
 Finds the pieces of a project that matter for one task, so an AI like Claude reads less before it starts. It works for any project: code, tickets and documents, in one or more folders.
 
