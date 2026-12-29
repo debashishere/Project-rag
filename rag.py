@@ -360,7 +360,7 @@ def index_history(db, source, folder):
 
 
 MANY_NEW = 1000  # Fewer new files than this are never strange
-MANY_COPIES = 200  # A project has a few equal files of its own. One old copy of SpoilerAlert brings about 600
+MANY_COPIES = 200  # A project has a few equal files of its own. One old copy of a medium repo brings about 600
 
 
 def most_new(added):
